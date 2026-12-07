@@ -4,7 +4,7 @@
   <a href="README.md">English</a> | <b>日本語</b>
 </p>
 
-# ALVR — 高精細 OpenXR デスクトップオーバーレイ フォーク
+# ALVR-Overlay — 高精細 OpenXR デスクトップオーバーレイ フォーク
 
 PC VR ゲームを Wi-Fi / USB 経由でスタンドアロン VR ヘッドセットへストリーミングする [ALVR](https://github.com/alvr-org/ALVR) に、**OpenXR ハードウェアコンポジタレイヤーによるネイティブ解像度のデスクトップ／ウィンドウオーバーレイ**を統合したフォークです。
 
@@ -110,8 +110,8 @@ ALVR が対応する OpenXR Android ヘッドセット全般で動作します�
 
 ### 1. クローンとサブモジュール初期化
 ```bash
-git clone --recursive https://github.com/minetake01/ALVR.git
-cd ALVR
+git clone --recursive https://github.com/minetake01/ALVR-Overlay.git
+cd ALVR-Overlay
 ```
 （`--recursive` なしでクローンした場合は `git submodule update --init --recursive` を実行してください。）
 

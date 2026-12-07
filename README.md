@@ -4,7 +4,7 @@
   <b>English</b> | <a href="README.ja.md">日本語</a>
 </p>
 
-# ALVR — High-Clarity OpenXR Desktop Overlay Fork
+# ALVR-Overlay — High-Clarity OpenXR Desktop Overlay Fork
 
 Stream PC VR games to standalone headsets over Wi-Fi / USB, with a built-in **native-resolution desktop and window overlay** rendered directly as OpenXR hardware composition layers.
 
@@ -110,8 +110,8 @@ To keep diffs against upstream ALVR minimal, overlay functionality is isolated i
 
 ### 1. Clone & Initialize Submodules
 ```bash
-git clone --recursive https://github.com/minetake01/ALVR.git
-cd ALVR
+git clone --recursive https://github.com/minetake01/ALVR-Overlay.git
+cd ALVR-Overlay
 ```
 (If already cloned without `--recursive`, run `git submodule update --init --recursive`.)
 
