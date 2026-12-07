@@ -1230,11 +1230,13 @@ pub fn poll_overlay_hand_inputs(
             let grab = read_scalar_button(xr_session, actions, *LEFT_SQUEEZE_VALUE_ID) > 0.65
                 || read_binary_button(xr_session, actions, *LEFT_SQUEEZE_CLICK_ID);
             let secondary = read_binary_button(xr_session, actions, *LEFT_Y_CLICK_ID);
+            let right_click_touch_mod = read_binary_button(xr_session, actions, *LEFT_X_TOUCH_ID);
+            let right_click_press_mod = read_binary_button(xr_session, actions, *LEFT_X_CLICK_ID);
             let stick = alvr_common::glam::Vec2::new(
                 read_scalar_button(xr_session, actions, *LEFT_THUMBSTICK_X_ID),
                 read_scalar_button(xr_session, actions, *LEFT_THUMBSTICK_Y_ID),
             );
-            // Left squeeze + left thumbstick click toggles overlay without colliding with SteamVR menu.
+            // Left squeeze + left thumbstick click toggles overlay, or double-tap Left X.
             let toggle_button =
                 grab && read_binary_button(xr_session, actions, *LEFT_THUMBSTICK_CLICK_ID);
 
@@ -1243,9 +1245,12 @@ pub fn poll_overlay_hand_inputs(
                 wrist_pose,
                 primary_click: trigger,
                 secondary_click: secondary,
+                right_click_touch_mod,
+                right_click_press_mod,
                 grab_held: grab,
                 stick,
                 toggle_button,
+                quick_toggle_tap: right_click_press_mod,
                 hand_pinch_distance_m,
             }
         } else {
@@ -1254,6 +1259,8 @@ pub fn poll_overlay_hand_inputs(
             let grab = read_scalar_button(xr_session, actions, *RIGHT_SQUEEZE_VALUE_ID) > 0.65
                 || read_binary_button(xr_session, actions, *RIGHT_SQUEEZE_CLICK_ID);
             let secondary = read_binary_button(xr_session, actions, *RIGHT_B_CLICK_ID);
+            let right_click_touch_mod = read_binary_button(xr_session, actions, *RIGHT_A_TOUCH_ID);
+            let right_click_press_mod = read_binary_button(xr_session, actions, *RIGHT_A_CLICK_ID);
             let stick = alvr_common::glam::Vec2::new(
                 read_scalar_button(xr_session, actions, *RIGHT_THUMBSTICK_X_ID),
                 read_scalar_button(xr_session, actions, *RIGHT_THUMBSTICK_Y_ID),
@@ -1264,9 +1271,12 @@ pub fn poll_overlay_hand_inputs(
                 wrist_pose,
                 primary_click: trigger,
                 secondary_click: secondary,
+                right_click_touch_mod,
+                right_click_press_mod,
                 grab_held: grab,
                 stick,
                 toggle_button: false,
+                quick_toggle_tap: false,
                 hand_pinch_distance_m,
             }
         }

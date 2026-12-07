@@ -170,6 +170,23 @@ pub struct HostSystemStatus {
     pub local_time_hhmm: String,
 }
 
+/// Live ALVR pipeline metrics (mirrors ALVR Dashboard Statistics).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+pub struct StreamMetricsSnapshot {
+    pub client_fps: f32,
+    pub server_fps: f32,
+    pub total_latency_ms: f32,
+    pub game_latency_ms: f32,
+    pub server_compositor_ms: f32,
+    pub encode_latency_ms: f32,
+    pub network_latency_ms: f32,
+    pub decode_latency_ms: f32,
+    pub client_compositor_ms: f32,
+    pub video_bitrate_mbps: f32,
+    pub throughput_mbps: f32,
+    pub video_packets_per_sec: u32,
+}
+
 /// Overlay control packets sent reliably from PC server to VR client.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum OverlayServerPacket {
@@ -178,6 +195,7 @@ pub enum OverlayServerPacket {
     AvailableSources(Vec<CaptureSourceInfo>),
     ImeState(ImeCandidateState),
     SystemStatus(HostSystemStatus),
+    StreamMetrics(StreamMetricsSnapshot),
     Notification(HostNotification),
     Error(String),
 }

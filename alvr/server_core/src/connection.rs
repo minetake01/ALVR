@@ -1127,11 +1127,18 @@ fn connection_pipeline(
     let haptics_sender = socket.request_stream(HAPTICS, preferred_transports.haptics);
     *ctx.haptics_sender.lock() = Some(haptics_sender);
 
+    // ---------- CONTROL SEND STREAM ----------
+
+    let control_sender = Arc::new(Mutex::new(
+        socket.request_stream(CONTROL, SocketTransport::Tcp),
+    ));
+
     // ---------- STATISTICS STREAM ----------
 
     let statistics_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
         let client_hostname = client_hostname.clone();
+        let control_sender = Arc::clone(&control_sender);
 
         let mut statics_receiver = socket.subscribe_to_stream::<ClientStatistics>(
             STATISTICS,
@@ -1149,10 +1156,12 @@ fn connection_pipeline(
                     return;
                 };
 
+                let mut overlay_metrics = None;
                 if let Some(stats) = &mut *ctx.statistics_manager.write() {
                     let timestamp = client_stats.target_timestamp;
                     let decoder_latency = client_stats.video_decode;
                     let (network_latency, game_latency) = stats.report_statistics(client_stats);
+                    overlay_metrics = stats.take_overlay_metrics();
 
                     ctx.events_sender
                         .send(ServerCoreEvent::GameRenderLatencyFeedback(game_latency))
@@ -1166,15 +1175,18 @@ fn connection_pipeline(
                         decoder_latency,
                     );
                 }
+
+                if let Some(metrics) = overlay_metrics {
+                    control_sender
+                        .lock()
+                        .send_header(&ServerControlPacket::Overlay(
+                            alvr_overlay_protocol::OverlayServerPacket::StreamMetrics(metrics),
+                        ))
+                        .ok();
+                }
             }
         }
     });
-
-    // ---------- CONTROL SEND STREAM ----------
-
-    let control_sender = Arc::new(Mutex::new(
-        socket.request_stream(CONTROL, SocketTransport::Tcp),
-    ));
 
     // ---------- OVERLAY STREAM ----------
 

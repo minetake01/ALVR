@@ -4,13 +4,21 @@ use crate::{
         panel_size_meters, resolve_panel_world_pose, spawn_pose_in_front_of_head,
     },
     input_mask::{HandSide, InputMaskState},
+    motion::{MotionChannel, MotionSpec, TactilePress, apply_origin_motion},
     storage,
     ui_widgets::{
-        KEYBOARD_TEX_H, KEYBOARD_TEX_W, KeyboardAction, NOTIF_TEX_H, NOTIF_TEX_W, PICKER_TEX_H,
-        PICKER_TEX_W, PickerAction, TOOLBAR_TEX_H, TOOLBAR_TEX_W, ToolbarAction, WRIST_TEX_H,
-        WRIST_TEX_W, WristAction, build_keyboard_buttons, build_picker_buttons,
-        build_toolbar_buttons, build_wrist_buttons, hit_test_buttons, render_keyboard,
-        render_notification, render_source_picker, render_toolbar, render_wrist_watch,
+        DominantHand, GLOBAL_SETTINGS_TEX_H, GLOBAL_SETTINGS_TEX_W, GlobalOverlayPrefs,
+        GlobalSettingsAction, GlobalSliderKind, KEYBOARD_TEX_H, KEYBOARD_TEX_W, KeyboardAction,
+        METRICS_TEX_H, METRICS_TEX_W, MetricsAction, NOTIF_TEX_H, NOTIF_TEX_W, NotifPosition,
+        PICKER_TEX_H, PICKER_TEX_W, PanelSliderKind, PanelUiExtras, PickerAction, RightClickMode,
+        SETTINGS_TEX_H, SETTINGS_TEX_W, SettingsAction, SettingsTab, TOOLBAR_TEX_H, TOOLBAR_TEX_W,
+        ToolbarAction, WRIST_MENU_TEX_H, WRIST_MENU_TEX_W, WRIST_TEX_H, WRIST_TEX_W,
+        WristMenuAction, WristWatchAction, build_global_settings_buttons, build_keyboard_buttons,
+        build_metrics_buttons, build_picker_buttons, build_settings_buttons, build_toolbar_buttons,
+        build_wrist_menu_buttons, build_wrist_watch_buttons, hit_test_buttons,
+        render_global_settings, render_keyboard, render_metrics_panel, render_notification,
+        render_panel_settings, render_source_picker, render_toolbar, render_wrist_menu,
+        render_wrist_watch,
     },
 };
 use alvr_common::{
@@ -18,29 +26,37 @@ use alvr_common::{
     glam::{Quat, UVec2, Vec2, Vec3},
 };
 use alvr_overlay_protocol::{
-    AtlasLayout, AtlasRect, CaptureSourceInfo, HostNotification, HostSystemStatus,
+    AtlasLayout, AtlasRect, CaptureSourceId, CaptureSourceInfo, HostNotification, HostSystemStatus,
     ImeCandidateState, MouseButton, OverlayAnchor, OverlayClientPacket, OverlayId, OverlayKeyEvent,
     OverlayPanelConfig, OverlayPointerEvent, OverlayServerPacket, OverlayShape,
+    StreamMetricsSnapshot,
 };
 use alvr_packets::ButtonEntry;
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     time::{Duration, Instant},
 };
 
 const MAX_PANELS: usize = 4;
 const MAX_NOTIFICATIONS: usize = 4;
+const METRICS_HISTORY_LEN: usize = 40;
 const NOTIFICATION_LIFETIME: Duration = Duration::from_secs(6);
-const WRIST_HOLD_VISIBLE: Duration = Duration::from_millis(1400);
+const WRIST_HOLD_VISIBLE: Duration = Duration::from_millis(1200);
+const DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(360);
 const PINCH_PRESS_THRESHOLD_M: f32 = 0.022;
 const PINCH_RELEASE_THRESHOLD_M: f32 = 0.032;
 
-const TOOLBAR_SIZE_M: Vec2 = Vec2::new(0.56, 0.064);
-const WRIST_SIZE_M: Vec2 = Vec2::new(0.22, 0.15);
-const PICKER_SIZE_M: Vec2 = Vec2::new(0.52, 0.42);
-const KEYBOARD_SIZE_M: Vec2 = Vec2::new(0.64, 0.28);
-const NOTIF_SIZE_M: Vec2 = Vec2::new(0.36, 0.082);
+// Optical Slate physical proportions (compact wrist watch, slim control rail, crisp popovers)
+const TOOLBAR_SIZE_M: Vec2 = Vec2::new(0.33, 0.048);
+const SETTINGS_SIZE_M: Vec2 = Vec2::new(0.42, 0.242);
+const WRIST_SIZE_M: Vec2 = Vec2::new(0.112, 0.041);
+const WRIST_MENU_SIZE_M: Vec2 = Vec2::new(0.172, 0.092);
+const PICKER_SIZE_M: Vec2 = Vec2::new(0.42, 0.31);
+const KEYBOARD_SIZE_M: Vec2 = Vec2::new(0.66, 0.262);
+const METRICS_SIZE_M: Vec2 = Vec2::new(0.40, 0.28);
+const GLOBAL_SETTINGS_SIZE_M: Vec2 = Vec2::new(0.42, 0.278);
+const NOTIF_SIZE_M: Vec2 = Vec2::new(0.33, 0.072);
 
 /// Input snapshot for one hand (controller or hand tracking) provided by OpenXR.
 #[derive(Clone, Copy, Debug, Default)]
@@ -49,9 +65,16 @@ pub struct HandOverlayInput {
     pub wrist_pose: Option<Pose>,
     pub primary_click: bool,
     pub secondary_click: bool,
+    /// Capacitive touch on primary face button (Right A touch / Left X touch) for right-click mod.
+    pub right_click_touch_mod: bool,
+    /// Physical click on primary face button (Right A click / Left X click) for right-click mod.
+    pub right_click_press_mod: bool,
     pub grab_held: bool,
     pub stick: Vec2,
+    /// Two-button chord toggle (Left Squeeze + Left Thumbstick Click).
     pub toggle_button: bool,
+    /// Single-button quick tap (Left X); double-tapping within 360 ms toggles overlay visibility.
+    pub quick_toggle_tap: bool,
     pub hand_pinch_distance_m: Option<f32>,
 }
 
@@ -63,6 +86,7 @@ pub struct RenderOverlayPanel {
     pub size_meters: Vec2,
     pub shape: OverlayShape,
     pub opacity: f32,
+    pub brightness: f32,
     pub atlas_rect: AtlasRect,
     pub hovered: bool,
 }
@@ -70,9 +94,13 @@ pub struct RenderOverlayPanel {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UiSurfaceKind {
     Toolbar,
+    PanelSettings,
     WristWatch,
+    WristMenu,
     SourcePicker,
     Keyboard,
+    Metrics,
+    GlobalSettings,
     Notification,
 }
 
@@ -81,17 +109,20 @@ pub struct RenderUiSurface {
     pub kind: UiSurfaceKind,
     pub pose: Pose,
     pub size_meters: Vec2,
+    pub opacity: f32,
     pub texture_size: UVec2,
-    /// Present only when the surface visuals changed and need re-upload to its GL swapchain.
+    /// Present only when the surface visuals changed and need re-upload to its swapchain.
     pub updated_rgba: Option<Vec<u8>>,
 }
 
-/// Laser ray visual state for rendering 3D glowing laser beam + reticle in front of overlays.
+/// Laser ray visual state for rendering 3D laser beam + tactile press reticle.
 #[derive(Clone, Copy, Debug)]
 pub struct LaserVisual {
     pub origin: Vec3,
     pub target: Vec3,
     pub pressing: bool,
+    /// Eased `0.0..=1.0` tactile press animation scalar (`110 ms` ease-out).
+    pub press_t: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +130,8 @@ enum GrabTarget {
     Panel(OverlayId),
     Keyboard,
     SourcePicker,
+    Metrics,
+    GlobalSettings,
 }
 
 struct GrabState {
@@ -106,6 +139,11 @@ struct GrabState {
     hand: HandSide,
     distance: f32,
     offset_in_world: Vec3,
+    /// Single-handed Grip + Trigger scale anchor (`hand_pos`, `base_width`).
+    trigger_scale_anchor: Option<(Vec3, f32)>,
+    /// Two-handed Both-Grips scale anchor (`inter_hand_dist`, `base_width`).
+    two_hand_base_dist: Option<f32>,
+    two_hand_base_width: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,21 +158,20 @@ enum RayTarget {
     Ui(UiSurfaceKind, HitResult),
 }
 
-/// Client-side overlay manager.
-///
-/// Manages 1..=4 simultaneous monitor/window panels in the single Quest-2-friendly atlas,
-/// horizon-leveled 3D grabbing, World/Head/Wrist anchoring, floating per-panel toolbar,
-/// left-wrist watch HUD, source picker (monitors + WGC windows), virtual keyboard with Japanese
-/// IME candidate bar, Windows toast notifications, hand-tracking pinch, layout persistence, and
-/// SteamVR input masking.
+/// Client-side overlay manager implementing the "Optical Slate" design system and interruptible
+/// `< 220 ms` ease-out spatial animations.
 pub struct OverlayManager {
+    session_start: Instant,
     visible: bool,
+    streaming_active: bool,
     supports_cylinder: bool,
     max_atlas_resolution: UVec2,
-    max_fps: u32,
+    prefs: GlobalOverlayPrefs,
     storage_dir: Option<PathBuf>,
     next_overlay_id: u32,
     panels: Vec<OverlayPanelConfig>,
+    panel_extras: HashMap<OverlayId, PanelUiExtras>,
+    panel_motion: HashMap<OverlayId, MotionChannel>,
     focused_panel: Option<OverlayId>,
     atlas_layout: Option<AtlasLayout>,
     available_sources: Vec<CaptureSourceInfo>,
@@ -143,30 +180,62 @@ pub struct OverlayManager {
     ime_state: ImeCandidateState,
     notifications: VecDeque<(HostNotification, Instant)>,
 
+    // Live ALVR telemetry & rolling sparkline history
+    latest_metrics: StreamMetricsSnapshot,
+    latency_history: VecDeque<f32>,
+    fps_history: VecDeque<f32>,
+    metrics_open: bool,
+    metrics_pinned: bool,
+    metrics_pose: Pose,
+
+    // Global settings panel
+    global_settings_open: bool,
+    global_settings_tab: SettingsTab,
+    global_settings_pose: Pose,
+    low_battery_alerted: bool,
+    next_local_notif_id: u64,
+    smoothed_rays: [Option<Ray>; 2],
+
     // Client overlay UI states
     wrist_visible_until: Option<Instant>,
+    wrist_menu_open: bool,
+    settings_panel: Option<OverlayId>,
     picker_mode: Option<PickerMode>,
     picker_pose: Pose,
     picker_page: usize,
     keyboard_open: bool,
     keyboard_pose: Pose,
+    keyboard_move_locked: bool,
     kb_shift: bool,
     kb_ctrl: bool,
     kb_alt: bool,
+    last_sent_volume: f32,
+
+    // Interruptible GPU-composited motion channels & cached exit poses
+    ui_motion: HashMap<UiSurfaceKind, MotionChannel>,
+    last_ui_poses: HashMap<UiSurfaceKind, Pose>,
+    reticle_press: [TactilePress; 2],
 
     // Dirty tracking for zero-cost idle UI Quad textures
     hovered_ui: [Option<(UiSurfaceKind, Option<usize>)>; 2],
     last_toolbar_sig: u64,
+    last_settings_sig: u64,
     last_wrist_sig: u64,
+    last_wrist_menu_sig: u64,
     last_picker_sig: u64,
     last_keyboard_sig: u64,
+    last_metrics_sig: u64,
+    last_global_settings_sig: u64,
     last_notif_id: Option<u64>,
 
     // Interaction state
     input_mask: InputMaskState,
     prev_primary: [bool; 2],
     prev_secondary: [bool; 2],
+    active_mouse_btn: [Option<MouseButton>; 2],
     prev_toggle_btn: bool,
+    prev_quick_tap: bool,
+    last_quick_tap_time: Option<Instant>,
     hand_pinching: [bool; 2],
     grab: Option<GrabState>,
     active_lasers: [Option<LaserVisual>; 2],
@@ -186,22 +255,41 @@ impl OverlayManager {
             .as_deref()
             .and_then(storage::load_layout)
             .unwrap_or_default();
+        let saved_prefs = storage_dir
+            .as_deref()
+            .and_then(storage::load_prefs)
+            .unwrap_or_else(|| GlobalOverlayPrefs::new(max_fps, supports_cylinder));
         let next_overlay_id = saved_panels
             .iter()
             .map(|p| p.id.0)
             .max()
             .unwrap_or(0)
-            + 1;
+            .saturating_add(1);
         let focused_panel = saved_panels.first().map(|p| p.id);
 
+        let mut ui_motion = HashMap::new();
+        ui_motion.insert(UiSurfaceKind::Toolbar, MotionChannel::new(MotionSpec::CONTROL_RAIL));
+        ui_motion.insert(UiSurfaceKind::PanelSettings, MotionChannel::new(MotionSpec::POPOVER));
+        ui_motion.insert(UiSurfaceKind::WristWatch, MotionChannel::new(MotionSpec::WRIST_WATCH));
+        ui_motion.insert(UiSurfaceKind::WristMenu, MotionChannel::new(MotionSpec::POPOVER));
+        ui_motion.insert(UiSurfaceKind::SourcePicker, MotionChannel::new(MotionSpec::POPOVER));
+        ui_motion.insert(UiSurfaceKind::Keyboard, MotionChannel::new(MotionSpec::KEYBOARD));
+        ui_motion.insert(UiSurfaceKind::Metrics, MotionChannel::new(MotionSpec::POPOVER));
+        ui_motion.insert(UiSurfaceKind::GlobalSettings, MotionChannel::new(MotionSpec::POPOVER));
+        ui_motion.insert(UiSurfaceKind::Notification, MotionChannel::new(MotionSpec::TOAST));
+
         Self {
+            session_start: Instant::now(),
             visible: false,
+            streaming_active: false,
             supports_cylinder,
             max_atlas_resolution,
-            max_fps,
+            prefs: saved_prefs,
             storage_dir,
             next_overlay_id,
             panels: saved_panels,
+            panel_extras: HashMap::new(),
+            panel_motion: HashMap::new(),
             focused_panel,
             atlas_layout: None,
             available_sources: Vec::new(),
@@ -209,25 +297,51 @@ impl OverlayManager {
             hmd_battery_percent: None,
             ime_state: ImeCandidateState::default(),
             notifications: VecDeque::new(),
+            latest_metrics: StreamMetricsSnapshot::default(),
+            latency_history: VecDeque::with_capacity(METRICS_HISTORY_LEN),
+            fps_history: VecDeque::with_capacity(METRICS_HISTORY_LEN),
+            metrics_open: false,
+            metrics_pinned: false,
+            metrics_pose: Pose::IDENTITY,
+            global_settings_open: false,
+            global_settings_tab: SettingsTab::General,
+            global_settings_pose: Pose::IDENTITY,
+            low_battery_alerted: false,
+            next_local_notif_id: 900_000,
+            smoothed_rays: [None; 2],
             wrist_visible_until: None,
+            wrist_menu_open: false,
+            settings_panel: None,
             picker_mode: None,
             picker_pose: Pose::IDENTITY,
             picker_page: 0,
             keyboard_open: false,
             keyboard_pose: Pose::IDENTITY,
+            keyboard_move_locked: false,
             kb_shift: false,
             kb_ctrl: false,
             kb_alt: false,
+            last_sent_volume: -1.0,
+            ui_motion,
+            last_ui_poses: HashMap::new(),
+            reticle_press: [TactilePress::new(); 2],
             hovered_ui: [None; 2],
             last_toolbar_sig: 0,
+            last_settings_sig: 0,
             last_wrist_sig: 0,
+            last_wrist_menu_sig: 0,
             last_picker_sig: 0,
             last_keyboard_sig: 0,
+            last_metrics_sig: 0,
+            last_global_settings_sig: 0,
             last_notif_id: None,
             input_mask: InputMaskState::new(),
             prev_primary: [false; 2],
             prev_secondary: [false; 2],
+            active_mouse_btn: [None; 2],
             prev_toggle_btn: false,
+            prev_quick_tap: false,
+            last_quick_tap_time: None,
             hand_pinching: [false; 2],
             grab: None,
             active_lasers: [None; 2],
@@ -246,7 +360,60 @@ impl OverlayManager {
     }
 
     pub fn set_hmd_battery(&mut self, percent: u8) {
-        self.hmd_battery_percent = Some(percent.min(100));
+        let clamped = percent.min(100);
+        self.hmd_battery_percent = Some(clamped);
+        let warn_pct = self.prefs.low_battery_warn_pct;
+        if warn_pct > 0 && clamped <= warn_pct {
+            if !self.low_battery_alerted {
+                self.low_battery_alerted = true;
+                self.push_local_notification(
+                    "ALVR Battery",
+                    "HMD Battery Low",
+                    &format!("Headset battery is at {clamped}%"),
+                );
+            }
+        } else if clamped > warn_pct.saturating_add(5) {
+            self.low_battery_alerted = false;
+        }
+    }
+
+    fn push_local_notification(&mut self, app_name: &str, title: &str, body: &str) {
+        self.next_local_notif_id += 1;
+        self.notifications.push_back((
+            HostNotification {
+                id: self.next_local_notif_id,
+                app_name: app_name.to_owned(),
+                title: title.to_owned(),
+                body: body.to_owned(),
+            },
+            Instant::now(),
+        ));
+        while self.notifications.len() > MAX_NOTIFICATIONS {
+            self.notifications.pop_front();
+        }
+    }
+
+    fn watch_size_m(&self) -> Vec2 {
+        WRIST_SIZE_M * self.prefs.wrist_scale.clamp(0.8, 1.3)
+    }
+
+    fn wrist_menu_size_m(&self) -> Vec2 {
+        WRIST_MENU_SIZE_M * self.prefs.wrist_scale.clamp(0.8, 1.3)
+    }
+
+    fn keyboard_size_m(&self) -> Vec2 {
+        KEYBOARD_SIZE_M * self.prefs.keyboard_scale.clamp(0.75, 1.3)
+    }
+
+    fn notif_size_m(&self) -> Vec2 {
+        NOTIF_SIZE_M * self.prefs.notification_scale.clamp(0.75, 1.3)
+    }
+
+    fn watch_host_wrist(&self, left_wrist: Option<Pose>, right_wrist: Option<Pose>) -> Option<Pose> {
+        match self.prefs.dominant_hand {
+            DominantHand::Right => left_wrist,
+            DominantHand::Left => right_wrist,
+        }
     }
 
     pub fn active_lasers(&self) -> [Option<LaserVisual>; 2] {
@@ -255,6 +422,71 @@ impl OverlayManager {
 
     pub fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
+    }
+
+    fn extras_for(&self, id: OverlayId) -> PanelUiExtras {
+        self.panel_extras
+            .get(&id)
+            .copied()
+            .unwrap_or_else(PanelUiExtras::new)
+    }
+
+    fn panel_want_shown(&self, panel: &OverlayPanelConfig) -> bool {
+        panel.visible && (self.visible || self.extras_for(panel.id).pinned)
+    }
+
+    fn any_panel_wanted(&self) -> bool {
+        self.panels.iter().any(|p| self.panel_want_shown(p))
+    }
+
+    fn default_panel_shape(&self) -> OverlayShape {
+        if self.prefs.default_curved && self.supports_cylinder {
+            OverlayShape::Cylinder { radius: 1.8 }
+        } else {
+            OverlayShape::Quad
+        }
+    }
+
+    fn update_streaming_state(&mut self) {
+        let should_stream = self.any_panel_wanted();
+        if should_stream != self.streaming_active {
+            self.streaming_active = should_stream;
+            if should_stream {
+                self.sync_active_tiles();
+            }
+            self.pending_packets
+                .push(OverlayClientPacket::SetStreamingActive(should_stream));
+        }
+    }
+
+    fn tick_ui_motion(&mut self, kind: UiSurfaceKind, now: Instant, want_open: bool) -> (f32, bool, MotionSpec) {
+        let reduced = self.prefs.reduced_motion;
+        let ch = self
+            .ui_motion
+            .entry(kind)
+            .or_insert_with(|| MotionChannel::new(MotionSpec::POPOVER));
+        if reduced {
+            ch.snap(want_open, now);
+            (ch.eased(), want_open, ch.spec())
+        } else {
+            let p = ch.update(now, want_open);
+            (p, ch.is_visible(), ch.spec())
+        }
+    }
+
+    fn source_labels_for(&self, source_id: &CaptureSourceId) -> (String, String) {
+        if let Some(info) = self.available_sources.iter().find(|s| &s.id == source_id) {
+            let tag = match info.id {
+                CaptureSourceId::Window { .. } => "Window".into(),
+                CaptureSourceId::Monitor { .. } if info.is_primary => "Primary".into(),
+                CaptureSourceId::Monitor { .. } => format!("{}p", info.resolution.y),
+            };
+            return (info.title.clone(), tag);
+        }
+        match source_id {
+            CaptureSourceId::Monitor { index, .. } => (format!("Display {}", index + 1), "Monitor".into()),
+            CaptureSourceId::Window { hwnd } => (format!("Window 0x{hwnd:X}"), "Window".into()),
+        }
     }
 
     pub fn handle_server_packet(&mut self, packet: OverlayServerPacket, head_pose: Pose) {
@@ -276,12 +508,8 @@ impl OverlayManager {
                         visible: true,
                         anchor: OverlayAnchor::World,
                         local_pose: spawn_pose_in_front_of_head(head_pose, 1.35),
-                        width_meters: 1.4,
-                        shape: if self.supports_cylinder {
-                            OverlayShape::Cylinder { radius: 1.8 }
-                        } else {
-                            OverlayShape::Quad
-                        },
+                        width_meters: self.prefs.default_width_m,
+                        shape: self.default_panel_shape(),
                         opacity: 1.0,
                         interactive: true,
                     });
@@ -297,10 +525,23 @@ impl OverlayManager {
             OverlayServerPacket::SystemStatus(status) => {
                 self.system_status = status;
             }
+            OverlayServerPacket::StreamMetrics(snap) => {
+                self.latest_metrics = snap;
+                self.latency_history.push_back(snap.total_latency_ms);
+                while self.latency_history.len() > METRICS_HISTORY_LEN {
+                    self.latency_history.pop_front();
+                }
+                self.fps_history.push_back(snap.client_fps);
+                while self.fps_history.len() > METRICS_HISTORY_LEN {
+                    self.fps_history.pop_front();
+                }
+            }
             OverlayServerPacket::Notification(notif) => {
-                self.notifications.push_back((notif, Instant::now()));
-                while self.notifications.len() > MAX_NOTIFICATIONS {
-                    self.notifications.pop_front();
+                if self.prefs.notifications_enabled {
+                    self.notifications.push_back((notif, Instant::now()));
+                    while self.notifications.len() > MAX_NOTIFICATIONS {
+                        self.notifications.pop_front();
+                    }
                 }
             }
             OverlayServerPacket::Error(msg) => {
@@ -313,19 +554,46 @@ impl OverlayManager {
     pub fn toggle_visibility(&mut self, head_pose: Pose) {
         self.visible = !self.visible;
         if self.visible {
-            self.recenter_world_panels(head_pose);
+            if self.panels.is_empty()
+                && let Some(primary) = self
+                    .available_sources
+                    .iter()
+                    .find(|s| s.is_primary)
+                    .or_else(|| self.available_sources.first())
+            {
+                let id = OverlayId(self.next_overlay_id);
+                self.next_overlay_id += 1;
+                self.panels.push(OverlayPanelConfig {
+                    id,
+                    source_id: primary.id.clone(),
+                    visible: true,
+                    anchor: OverlayAnchor::World,
+                    local_pose: spawn_pose_in_front_of_head(head_pose, 1.35),
+                    width_meters: self.prefs.default_width_m,
+                    shape: self.default_panel_shape(),
+                    opacity: 1.0,
+                    interactive: true,
+                });
+                self.focused_panel = Some(id);
+            } else {
+                self.recenter_world_panels(head_pose);
+            }
             self.sync_active_tiles();
-            self.pending_packets
-                .push(OverlayClientPacket::SetStreamingActive(true));
         } else {
             self.grab = None;
+            self.settings_panel = None;
             self.picker_mode = None;
-            self.keyboard_open = false;
+            if self.prefs.keyboard_auto_hide {
+                self.keyboard_open = false;
+            }
+            self.global_settings_open = false;
+            if !self.metrics_pinned {
+                self.metrics_open = false;
+            }
             self.hovered_panel = [None; 2];
             self.active_lasers = [None; 2];
-            self.pending_packets
-                .push(OverlayClientPacket::SetStreamingActive(false));
         }
+        self.update_streaming_state();
     }
 
     fn recenter_world_panels(&mut self, head_pose: Pose) {
@@ -333,7 +601,7 @@ impl OverlayManager {
             .panels
             .iter()
             .enumerate()
-            .filter(|(_, p)| p.anchor == OverlayAnchor::World)
+            .filter(|(_, p)| p.anchor == OverlayAnchor::World && !self.extras_for(p.id).move_locked)
             .map(|(i, _)| i)
             .collect();
         let count = world_indices.len();
@@ -358,24 +626,44 @@ impl OverlayManager {
         let tiles: Vec<_> = self
             .panels
             .iter()
-            .filter(|p| p.visible)
+            .filter(|p| self.panel_want_shown(p))
             .map(|p| (p.id, p.source_id.clone()))
             .collect();
         self.pending_packets
             .push(OverlayClientPacket::SetActiveTiles {
                 tiles,
                 max_atlas_resolution: self.max_atlas_resolution,
-                max_fps: self.max_fps,
+                max_fps: self.prefs.max_fps,
             });
     }
 
-    fn wrist_watch_pose(&self, head_pose: Pose, left_wrist: Option<Pose>) -> Option<Pose> {
-        let wrist = left_wrist?;
-        let pos = wrist.position + wrist.orientation * Vec3::new(0.0, 0.085, 0.02);
+    fn wrist_watch_pose(
+        &self,
+        head_pose: Pose,
+        left_wrist: Option<Pose>,
+        right_wrist: Option<Pose>,
+    ) -> Option<Pose> {
+        let wrist = self.watch_host_wrist(left_wrist, right_wrist)?;
+        let x_side = match self.prefs.dominant_hand {
+            DominantHand::Right => -0.012,
+            DominantHand::Left => 0.012,
+        };
+        let pos = wrist.position + wrist.orientation * Vec3::new(x_side, 0.056, 0.010);
         Some(Pose {
             orientation: face_viewer_horizon_level(pos, head_pose.position),
             position: pos,
         })
+    }
+
+    fn wrist_menu_pose(&self, watch_pose: Pose) -> Pose {
+        let w_sz = self.watch_size_m();
+        let m_sz = self.wrist_menu_size_m();
+        let offset = watch_pose.orientation
+            * Vec3::new(0.0, w_sz.y * 0.5 + m_sz.y * 0.5 + 0.012, 0.008);
+        Pose {
+            orientation: watch_pose.orientation,
+            position: watch_pose.position + offset,
+        }
     }
 
     fn toolbar_pose_for_focused(
@@ -400,7 +688,7 @@ impl OverlayManager {
         )?;
         let src_res = self.source_resolution_for(panel.id);
         let size = panel_size_meters(panel.width_meters, src_res);
-        let offset = world_pose.orientation * Vec3::new(0.0, -(size.y * 0.5 + 0.055), 0.025);
+        let offset = world_pose.orientation * Vec3::new(0.0, -(size.y * 0.5 + 0.036), 0.028);
         Some((
             panel.id,
             Pose {
@@ -410,14 +698,67 @@ impl OverlayManager {
         ))
     }
 
-    fn notification_pose(&self, head_pose: Pose) -> Pose {
+    fn popover_pose_above_rail(&self, rail_pose: Pose, popover_height_m: f32) -> Pose {
+        let offset = rail_pose.orientation
+            * Vec3::new(0.0, TOOLBAR_SIZE_M.y * 0.5 + popover_height_m * 0.5 + 0.014, 0.018);
         Pose {
-            orientation: head_pose.orientation,
-            position: head_pose.position + head_pose.orientation * Vec3::new(0.24, 0.16, -0.95),
+            orientation: rail_pose.orientation,
+            position: rail_pose.position + offset,
         }
     }
 
-    fn wrist_watch_visible(&self, now: Instant) -> bool {
+    fn settings_popover_pose(
+        &self,
+        head_pose: Pose,
+        left_wrist: Option<Pose>,
+        right_wrist: Option<Pose>,
+    ) -> Option<(OverlayId, Pose)> {
+        let target_id = self.settings_panel?;
+        let (focused_id, rail_pose) =
+            self.toolbar_pose_for_focused(head_pose, left_wrist, right_wrist)?;
+        if focused_id != target_id {
+            return None;
+        }
+        Some((
+            target_id,
+            self.popover_pose_above_rail(rail_pose, SETTINGS_SIZE_M.y),
+        ))
+    }
+
+    fn picker_effective_pose(
+        &self,
+        head_pose: Pose,
+        left_wrist: Option<Pose>,
+        right_wrist: Option<Pose>,
+    ) -> Option<Pose> {
+        let mode = self.picker_mode?;
+        match mode {
+            PickerMode::SwitchPanelSource(pid) => {
+                if let Some((fid, rail_pose)) =
+                    self.toolbar_pose_for_focused(head_pose, left_wrist, right_wrist)
+                    && fid == pid
+                {
+                    return Some(self.popover_pose_above_rail(rail_pose, PICKER_SIZE_M.y));
+                }
+                Some(self.picker_pose)
+            }
+            PickerMode::AddNewPanel => Some(self.picker_pose),
+        }
+    }
+
+    fn notification_pose(&self, head_pose: Pose) -> Pose {
+        let local = match self.prefs.notification_pos {
+            NotifPosition::TopRight => Vec3::new(0.24, 0.16, -0.95),
+            NotifPosition::TopCenter => Vec3::new(0.0, 0.21, -0.95),
+            NotifPosition::BottomCenter => Vec3::new(0.0, -0.19, -0.95),
+        };
+        Pose {
+            orientation: head_pose.orientation,
+            position: head_pose.position + head_pose.orientation * local,
+        }
+    }
+
+    fn wrist_watch_wanted(&self, now: Instant) -> bool {
         self.wrist_visible_until.is_some_and(|until| now <= until)
     }
 
@@ -431,56 +772,117 @@ impl OverlayManager {
         raw_buttons: Vec<ButtonEntry>,
         classify_hand: impl Fn(u64) -> Option<HandSide>,
     ) -> (Vec<ButtonEntry>, Vec<OverlayClientPacket>) {
-        // 1. Instant toggle shortcut (Left Squeeze + Left Stick Click)
+        // 1a. Chord toggle (Left Squeeze + Left Stick Click)
         let toggle_btn = hands[0].toggle_button;
         if toggle_btn && !self.prev_toggle_btn {
             self.toggle_visibility(head_pose);
         }
         self.prev_toggle_btn = toggle_btn;
 
-        // 2. Wrist Watch reveal when glancing at left wrist
+        // 1b. Quick ergonomic Double-Tap Left X toggle (within 360 ms)
+        let quick_tap = hands[0].quick_toggle_tap;
+        if quick_tap && !self.prev_quick_tap {
+            if let Some(prev) = self.last_quick_tap_time
+                && now.saturating_duration_since(prev) <= DOUBLE_TAP_WINDOW
+            {
+                self.last_quick_tap_time = None;
+                self.toggle_visibility(head_pose);
+            } else {
+                self.last_quick_tap_time = Some(now);
+            }
+        }
+        self.prev_quick_tap = quick_tap;
+
+        // 2. Compact Wrist Watch glance reveal (automatically on non-dominant wrist)
         let left_wrist = hands[0].wrist_pose;
         let right_wrist = hands[1].wrist_pose;
-        if let Some(lw) = left_wrist {
-            let wrist_to_head = (head_pose.position - lw.position).normalize_or_zero();
+        let glance_dot = self.prefs.glance_sensitivity.dot_threshold();
+        if let Some(hw) = self.watch_host_wrist(left_wrist, right_wrist) {
+            let wrist_to_head = (head_pose.position - hw.position).normalize_or_zero();
             let head_forward = (head_pose.orientation * Vec3::NEG_Z).normalize_or_zero();
-            let dist = head_pose.position.distance(lw.position);
-            if head_forward.dot(-wrist_to_head) > 0.78 && (0.15..=0.65).contains(&dist) {
+            let dist = head_pose.position.distance(hw.position);
+            if head_forward.dot(-wrist_to_head) > glance_dot && (0.12..=0.65).contains(&dist) {
                 self.wrist_visible_until = Some(now + WRIST_HOLD_VISIBLE);
             }
         }
+        if !self.wrist_watch_wanted(now) {
+            self.wrist_menu_open = false;
+        }
 
-        // 3. Process active grab (with horizon auto-leveling)
+        // 3. Process active grab (move + Grip+Trigger forward/back scale + Both-Grips scale + stick depth/curve)
         if let Some(grab) = &mut self.grab {
             let hand_idx = grab.hand as usize;
+            let other_idx = 1 - hand_idx;
             let hand = hands[hand_idx];
+            let other_hand = hands[other_idx];
+
             if hand.grab_held
                 && let Some(aim_pose) = hand.aim_pose
             {
                 let ray = Ray::from_openxr_pose(aim_pose);
-                // Stick Y pushes/pulls distance smoothly while grabbed
                 if hand.stick.y.abs() > 0.25 {
                     grab.distance = (grab.distance + hand.stick.y * 0.02).clamp(0.45, 3.5);
                 }
-                let new_pos = ray.origin + ray.dir * grab.distance + grab.offset_in_world;
-                let leveled_ori = face_viewer_horizon_level(new_pos, head_pose.position);
 
                 match grab.target {
                     GrabTarget::Panel(overlay_id) => {
                         if let Some(panel) = self.panels.iter_mut().find(|p| p.id == overlay_id) {
-                            if panel.anchor == OverlayAnchor::World {
-                                panel.local_pose = Pose {
-                                    orientation: leveled_ori,
-                                    position: new_pos,
-                                };
+                            // Mode A: Single-Handed Grip + Trigger forward/back scale!
+                            if hand.primary_click {
+                                let (anchor_pos, base_w) =
+                                    *grab.trigger_scale_anchor.get_or_insert((
+                                        aim_pose.position,
+                                        panel.width_meters,
+                                    ));
+                                let forward = (panel.local_pose.position - head_pose.position)
+                                    .normalize_or_zero();
+                                let delta_fwd = (aim_pose.position - anchor_pos).dot(forward);
+                                // Moving hand forward enlarges, pulling hand back shrinks smoothly.
+                                let scale = (1.0 + delta_fwd * 3.0).clamp(0.30, 3.2);
+                                panel.width_meters = (base_w * scale).clamp(0.40, 3.0);
+                            } else {
+                                if grab.trigger_scale_anchor.take().is_some() {
+                                    // Re-anchor smoothly when exiting Trigger scale so panel never jumps
+                                    let hit_pt = ray.origin + ray.dir * grab.distance;
+                                    grab.offset_in_world = panel.local_pose.position - hit_pt;
+                                }
+                                let new_pos =
+                                    ray.origin + ray.dir * grab.distance + grab.offset_in_world;
+                                let leveled_ori =
+                                    face_viewer_horizon_level(new_pos, head_pose.position);
+                                if panel.anchor == OverlayAnchor::World {
+                                    panel.local_pose = Pose {
+                                        orientation: leveled_ori,
+                                        position: new_pos,
+                                    };
+                                }
                             }
+
+                            // Mode B: Two-Handed Both-Grips spread/pinch resize
+                            if other_hand.grab_held
+                                && let Some(other_aim) = other_hand.aim_pose
+                            {
+                                let dist = aim_pose.position.distance(other_aim.position).max(0.08);
+                                if let Some(base_dist) = grab.two_hand_base_dist {
+                                    let scale = (dist / base_dist).clamp(0.35, 3.0);
+                                    panel.width_meters =
+                                        (grab.two_hand_base_width * scale).clamp(0.40, 3.0);
+                                } else {
+                                    grab.two_hand_base_dist = Some(dist);
+                                    grab.two_hand_base_width = panel.width_meters;
+                                }
+                            } else {
+                                grab.two_hand_base_dist = None;
+                            }
+
+                            // Stick X adjusts cylinder curvature while grabbing
                             if hand.stick.x.abs() > 0.25 && self.supports_cylinder {
                                 let cur_radius = match panel.shape {
                                     OverlayShape::Cylinder { radius } => radius,
-                                    OverlayShape::Quad => 4.8,
+                                    OverlayShape::Quad => 4.5,
                                 };
-                                let next = (cur_radius - hand.stick.x * 0.04).clamp(0.7, 5.0);
-                                panel.shape = if next >= 4.8 {
+                                let next = (cur_radius - hand.stick.x * 0.04).clamp(0.8, 4.6);
+                                panel.shape = if next >= 4.5 {
                                     OverlayShape::Quad
                                 } else {
                                     OverlayShape::Cylinder { radius: next }
@@ -489,15 +891,31 @@ impl OverlayManager {
                         }
                     }
                     GrabTarget::Keyboard => {
-                        let tilted = (leveled_ori * Quat::from_rotation_x(-0.28)).normalize();
+                        let new_pos = ray.origin + ray.dir * grab.distance + grab.offset_in_world;
+                        let leveled_ori = face_viewer_horizon_level(new_pos, head_pose.position);
                         self.keyboard_pose = Pose {
-                            orientation: tilted,
+                            orientation: (leveled_ori * Quat::from_rotation_x(-0.28)).normalize(),
                             position: new_pos,
                         };
                     }
                     GrabTarget::SourcePicker => {
+                        let new_pos = ray.origin + ray.dir * grab.distance + grab.offset_in_world;
                         self.picker_pose = Pose {
-                            orientation: leveled_ori,
+                            orientation: face_viewer_horizon_level(new_pos, head_pose.position),
+                            position: new_pos,
+                        };
+                    }
+                    GrabTarget::Metrics => {
+                        let new_pos = ray.origin + ray.dir * grab.distance + grab.offset_in_world;
+                        self.metrics_pose = Pose {
+                            orientation: face_viewer_horizon_level(new_pos, head_pose.position),
+                            position: new_pos,
+                        };
+                    }
+                    GrabTarget::GlobalSettings => {
+                        let new_pos = ray.origin + ray.dir * grab.distance + grab.offset_in_world;
+                        self.global_settings_pose = Pose {
+                            orientation: face_viewer_horizon_level(new_pos, head_pose.position),
                             position: new_pos,
                         };
                     }
@@ -507,13 +925,22 @@ impl OverlayManager {
             }
         }
 
-        // 4. Raycast each hand against all interactive UI surfaces and desktop panels.
+        // 4. Raycast each hand against interactive UI surfaces and desktop panels
         let mut captured = [false; 2];
+        let watch_size = self.watch_size_m();
+        let wmenu_size = self.wrist_menu_size_m();
+        let kb_size = self.keyboard_size_m();
         let wrist_pose = self
-            .wrist_watch_visible(now)
-            .then(|| self.wrist_watch_pose(head_pose, left_wrist))
+            .wrist_watch_wanted(now)
+            .then(|| self.wrist_watch_pose(head_pose, left_wrist, right_wrist))
             .flatten();
+        let wrist_menu_pose = wrist_pose
+            .filter(|_| self.wrist_menu_open)
+            .map(|wp| self.wrist_menu_pose(wp));
         let toolbar_info = self.toolbar_pose_for_focused(head_pose, left_wrist, right_wrist);
+        let settings_info = self.settings_popover_pose(head_pose, left_wrist, right_wrist);
+        let picker_pose_opt = self.picker_effective_pose(head_pose, left_wrist, right_wrist);
+        let metrics_shown = self.metrics_open && (self.visible || self.metrics_pinned);
 
         for (hand_idx, hand) in hands.iter().enumerate() {
             let side = if hand_idx == 0 {
@@ -523,10 +950,10 @@ impl OverlayManager {
             };
 
             // Hand-tracking pinch hysteresis
-            if let Some(dist) = hand.hand_pinch_distance_m {
-                if !self.hand_pinching[hand_idx] && dist < PINCH_PRESS_THRESHOLD_M {
+            if let Some(pinch_d) = hand.hand_pinch_distance_m {
+                if !self.hand_pinching[hand_idx] && pinch_d <= PINCH_PRESS_THRESHOLD_M {
                     self.hand_pinching[hand_idx] = true;
-                } else if self.hand_pinching[hand_idx] && dist > PINCH_RELEASE_THRESHOLD_M {
+                } else if self.hand_pinching[hand_idx] && pinch_d >= PINCH_RELEASE_THRESHOLD_M {
                     self.hand_pinching[hand_idx] = false;
                 }
             } else {
@@ -536,8 +963,14 @@ impl OverlayManager {
             let primary_now = hand.primary_click || self.hand_pinching[hand_idx];
             let primary_just_pressed = primary_now && !self.prev_primary[hand_idx];
             let secondary_now = hand.secondary_click;
+            let press_t = if self.prefs.reduced_motion {
+                if primary_now { 1.0 } else { 0.0 }
+            } else {
+                self.reticle_press[hand_idx].update(now, primary_now)
+            };
 
             let Some(aim_pose) = hand.aim_pose else {
+                self.smoothed_rays[hand_idx] = None;
                 self.hovered_panel[hand_idx] = None;
                 self.hovered_ui[hand_idx] = None;
                 self.active_lasers[hand_idx] = None;
@@ -545,73 +978,102 @@ impl OverlayManager {
                 self.prev_secondary[hand_idx] = secondary_now;
                 continue;
             };
+            let raw_ray = Ray::from_openxr_pose(aim_pose);
+            let smooth = self.prefs.pointer_smoothing.clamp(0.0, 0.80);
+            let ray = if smooth > 0.01
+                && let Some(prev) = self.smoothed_rays[hand_idx]
+            {
+                let alpha = (1.0 - smooth * 0.82).clamp(0.15, 1.0);
+                Ray {
+                    origin: prev.origin.lerp(raw_ray.origin, alpha),
+                    dir: prev.dir.lerp(raw_ray.dir, alpha).normalize_or_zero(),
+                }
+            } else {
+                raw_ray
+            };
+            self.smoothed_rays[hand_idx] = Some(ray);
 
-            let ray = Ray::from_openxr_pose(aim_pose);
             let mut best: Option<RayTarget> = None;
             let mut consider = |candidate: RayTarget| {
-                let cand_dist = match candidate {
+                let d = match candidate {
                     RayTarget::Panel(_, _, h) | RayTarget::Ui(_, h) => h.distance,
                 };
-                let prev_dist = best.map(|b| match b {
+                let prev_d = best.map_or(f32::MAX, |b| match b {
                     RayTarget::Panel(_, _, h) | RayTarget::Ui(_, h) => h.distance,
                 });
-                if prev_dist.is_none_or(|d| cand_dist < d) {
+                if d < prev_d {
                     best = Some(candidate);
                 }
             };
 
-            // Wrist Watch (right hand interacts with left wrist watch)
-            if hand_idx == 1
-                && let Some(wp) = wrist_pose
-                && let Some(hit) = intersect_ray_quad(ray, wp, WRIST_SIZE_M)
+            // Interactive UI surfaces
+            if let Some(wp) = wrist_pose
+                && let Some(hit) = intersect_ray_quad(ray, wp, watch_size)
             {
                 consider(RayTarget::Ui(UiSurfaceKind::WristWatch, hit));
             }
-
-            // Floating Toolbar
+            if let Some(wmp) = wrist_menu_pose
+                && let Some(hit) = intersect_ray_quad(ray, wmp, wmenu_size)
+            {
+                consider(RayTarget::Ui(UiSurfaceKind::WristMenu, hit));
+            }
             if let Some((_, tp)) = toolbar_info
                 && let Some(hit) = intersect_ray_quad(ray, tp, TOOLBAR_SIZE_M)
             {
                 consider(RayTarget::Ui(UiSurfaceKind::Toolbar, hit));
             }
-
-            // Source Picker
-            if self.picker_mode.is_some()
-                && let Some(hit) = intersect_ray_quad(ray, self.picker_pose, PICKER_SIZE_M)
+            if let Some((_, sp)) = settings_info
+                && let Some(hit) = intersect_ray_quad(ray, sp, SETTINGS_SIZE_M)
+            {
+                consider(RayTarget::Ui(UiSurfaceKind::PanelSettings, hit));
+            }
+            if let Some(pp) = picker_pose_opt
+                && let Some(hit) = intersect_ray_quad(ray, pp, PICKER_SIZE_M)
             {
                 consider(RayTarget::Ui(UiSurfaceKind::SourcePicker, hit));
             }
-
-            // Virtual Keyboard
             if self.keyboard_open
-                && let Some(hit) = intersect_ray_quad(ray, self.keyboard_pose, KEYBOARD_SIZE_M)
+                && let Some(hit) = intersect_ray_quad(ray, self.keyboard_pose, kb_size)
             {
                 consider(RayTarget::Ui(UiSurfaceKind::Keyboard, hit));
             }
+            if metrics_shown
+                && let Some(hit) = intersect_ray_quad(ray, self.metrics_pose, METRICS_SIZE_M)
+            {
+                consider(RayTarget::Ui(UiSurfaceKind::Metrics, hit));
+            }
+            if self.global_settings_open
+                && let Some(hit) =
+                    intersect_ray_quad(ray, self.global_settings_pose, GLOBAL_SETTINGS_SIZE_M)
+            {
+                consider(RayTarget::Ui(UiSurfaceKind::GlobalSettings, hit));
+            }
 
-            // Desktop / Window panels
-            if self.visible {
-                for panel in self.panels.iter().filter(|p| p.visible && p.interactive) {
-                    let Some(world_pose) = resolve_panel_world_pose(
-                        panel.anchor,
-                        panel.local_pose,
-                        head_pose,
-                        left_wrist,
-                        right_wrist,
-                    ) else {
-                        continue;
-                    };
-                    let src_res = self.source_resolution_for(panel.id);
-                    let size = panel_size_meters(panel.width_meters, src_res);
-                    if let Some(hit) = intersect_ray_panel(
-                        ray,
-                        world_pose,
-                        size,
-                        panel.shape,
-                        self.supports_cylinder,
-                    ) {
-                        consider(RayTarget::Panel(panel.id, world_pose, hit));
-                    }
+            // Desktop / window panels
+            for panel in self
+                .panels
+                .iter()
+                .filter(|p| self.panel_want_shown(p) && p.interactive)
+            {
+                let Some(world_pose) = resolve_panel_world_pose(
+                    panel.anchor,
+                    panel.local_pose,
+                    head_pose,
+                    left_wrist,
+                    right_wrist,
+                ) else {
+                    continue;
+                };
+                let src_res = self.source_resolution_for(panel.id);
+                let size = panel_size_meters(panel.width_meters, src_res);
+                if let Some(hit) = intersect_ray_panel(
+                    ray,
+                    world_pose,
+                    size,
+                    panel.shape,
+                    self.supports_cylinder,
+                ) {
+                    consider(RayTarget::Panel(panel.id, world_pose, hit));
                 }
             }
 
@@ -623,32 +1085,42 @@ impl OverlayManager {
                         origin: ray.origin,
                         target: hit.world_point,
                         pressing: primary_now,
+                        press_t,
                     });
 
-                    if kind == UiSurfaceKind::WristWatch {
+                    if matches!(kind, UiSurfaceKind::WristWatch | UiSurfaceKind::WristMenu) {
                         self.wrist_visible_until = Some(now + WRIST_HOLD_VISIBLE);
                     }
 
-                    // Allow grabbing Keyboard or SourcePicker with Grip
+                    // Grabbable floating UI panels
                     if hand.grab_held && self.grab.is_none() {
-                        match kind {
-                            UiSurfaceKind::Keyboard => {
-                                self.grab = Some(GrabState {
-                                    target: GrabTarget::Keyboard,
-                                    hand: side,
-                                    distance: hit.distance,
-                                    offset_in_world: self.keyboard_pose.position - hit.world_point,
-                                });
+                        let new_grab = match kind {
+                            UiSurfaceKind::Keyboard if !self.keyboard_move_locked => {
+                                Some((GrabTarget::Keyboard, self.keyboard_pose.position, KEYBOARD_SIZE_M.x))
                             }
-                            UiSurfaceKind::SourcePicker => {
-                                self.grab = Some(GrabState {
-                                    target: GrabTarget::SourcePicker,
-                                    hand: side,
-                                    distance: hit.distance,
-                                    offset_in_world: self.picker_pose.position - hit.world_point,
-                                });
+                            UiSurfaceKind::SourcePicker
+                                if self.picker_mode == Some(PickerMode::AddNewPanel) =>
+                            {
+                                Some((GrabTarget::SourcePicker, self.picker_pose.position, PICKER_SIZE_M.x))
                             }
-                            _ => {}
+                            UiSurfaceKind::Metrics => {
+                                Some((GrabTarget::Metrics, self.metrics_pose.position, METRICS_SIZE_M.x))
+                            }
+                            UiSurfaceKind::GlobalSettings => {
+                                Some((GrabTarget::GlobalSettings, self.global_settings_pose.position, GLOBAL_SETTINGS_SIZE_M.x))
+                            }
+                            _ => None,
+                        };
+                        if let Some((target, pos, base_w)) = new_grab {
+                            self.grab = Some(GrabState {
+                                target,
+                                hand: side,
+                                distance: hit.distance,
+                                offset_in_world: pos - hit.world_point,
+                                trigger_scale_anchor: None,
+                                two_hand_base_dist: None,
+                                two_hand_base_width: base_w,
+                            });
                         }
                     }
 
@@ -656,9 +1128,8 @@ impl OverlayManager {
                         kind,
                         hit.uv,
                         primary_just_pressed,
+                        primary_now,
                         head_pose,
-                        left_wrist,
-                        right_wrist,
                     );
                     self.hovered_ui[hand_idx] = Some((kind, btn_idx));
                 }
@@ -671,14 +1142,24 @@ impl OverlayManager {
                         origin: ray.origin,
                         target: hit.world_point,
                         pressing: primary_now,
+                        press_t,
                     });
 
-                    if hand.grab_held && self.grab.is_none() {
+                    let move_locked = self.extras_for(overlay_id).move_locked;
+                    if hand.grab_held && self.grab.is_none() && !move_locked {
+                        let base_w = self
+                            .panels
+                            .iter()
+                            .find(|p| p.id == overlay_id)
+                            .map_or(1.35, |p| p.width_meters);
                         self.grab = Some(GrabState {
                             target: GrabTarget::Panel(overlay_id),
                             hand: side,
                             distance: hit.distance,
                             offset_in_world: world_pose.position - hit.world_point,
+                            trigger_scale_anchor: None,
+                            two_hand_base_dist: None,
+                            two_hand_base_width: base_w,
                         });
                     } else if self.grab.as_ref().is_none_or(|g| g.hand != side) {
                         self.pending_packets
@@ -687,16 +1168,42 @@ impl OverlayManager {
                                 uv: hit.uv,
                             }));
 
-                        if primary_now != self.prev_primary[hand_idx] {
+                        // Trigger click with Right-Click Modifier (Touch A/X + Trigger or Click A/X + Trigger)
+                        if primary_now && !self.prev_primary[hand_idx] {
+                            let use_right = match self.prefs.right_click_mode {
+                                RightClickMode::TouchModTrigger => hand.right_click_touch_mod,
+                                RightClickMode::ClickModTrigger => hand.right_click_press_mod,
+                                RightClickMode::DirectSecondary => false,
+                            };
+                            let btn = if use_right {
+                                MouseButton::Right
+                            } else {
+                                MouseButton::Left
+                            };
+                            self.active_mouse_btn[hand_idx] = Some(btn);
                             self.pending_packets.push(OverlayClientPacket::Pointer(
                                 OverlayPointerEvent::Button {
                                     overlay_id,
                                     uv: hit.uv,
-                                    button: MouseButton::Left,
-                                    pressed: primary_now,
+                                    button: btn,
+                                    pressed: true,
+                                },
+                            ));
+                        } else if !primary_now && self.prev_primary[hand_idx] {
+                            let btn = self.active_mouse_btn[hand_idx]
+                                .take()
+                                .unwrap_or(MouseButton::Left);
+                            self.pending_packets.push(OverlayClientPacket::Pointer(
+                                OverlayPointerEvent::Button {
+                                    overlay_id,
+                                    uv: hit.uv,
+                                    button: btn,
+                                    pressed: false,
                                 },
                             ));
                         }
+
+                        // Direct Secondary button (Left Y / Right B) also fires Right Click
                         if secondary_now != self.prev_secondary[hand_idx] {
                             self.pending_packets.push(OverlayClientPacket::Pointer(
                                 OverlayPointerEvent::Button {
@@ -707,27 +1214,29 @@ impl OverlayManager {
                                 },
                             ));
                         }
+
                         if hand.stick.length_squared() > 0.04 {
+                            let spd = self.prefs.scroll_speed;
                             self.pending_packets.push(OverlayClientPacket::Pointer(
                                 OverlayPointerEvent::Scroll {
                                     overlay_id,
                                     uv: hit.uv,
-                                    delta_x: hand.stick.x * 0.25,
-                                    delta_y: hand.stick.y * 0.25,
+                                    delta_x: hand.stick.x * spd,
+                                    delta_y: hand.stick.y * spd,
                                 },
                             ));
                         }
                     }
                 }
                 None => {
-                    if self.prev_primary[hand_idx]
+                    if let Some(btn) = self.active_mouse_btn[hand_idx].take()
                         && let Some((prev_id, prev_hit)) = self.hovered_panel[hand_idx]
                     {
                         self.pending_packets.push(OverlayClientPacket::Pointer(
                             OverlayPointerEvent::Button {
                                 overlay_id: prev_id,
                                 uv: prev_hit.uv,
-                                button: MouseButton::Left,
+                                button: btn,
                                 pressed: false,
                             },
                         ));
@@ -762,9 +1271,8 @@ impl OverlayManager {
         kind: UiSurfaceKind,
         uv: Vec2,
         clicked: bool,
+        held: bool,
         head_pose: Pose,
-        left_wrist: Option<Pose>,
-        right_wrist: Option<Pose>,
     ) -> Option<usize> {
         match kind {
             UiSurfaceKind::Toolbar => {
@@ -772,23 +1280,89 @@ impl OverlayManager {
                     .focused_panel
                     .or_else(|| self.panels.iter().find(|p| p.visible).map(|p| p.id))?;
                 let panel = self.panels.iter().find(|p| p.id == panel_id)?.clone();
-                let buttons = build_toolbar_buttons(&panel);
+                let (title, tag) = self.source_labels_for(&panel.source_id);
+                let extras = self.extras_for(panel_id);
+                let buttons = build_toolbar_buttons(
+                    &panel,
+                    &title,
+                    &tag,
+                    extras.pinned,
+                    self.settings_panel == Some(panel_id),
+                );
                 let (idx, action) = hit_test_buttons(&buttons, uv)?;
                 if clicked {
-                    self.execute_toolbar_action(action, head_pose, left_wrist, right_wrist);
+                    self.execute_toolbar_action(action, head_pose);
+                }
+                Some(idx)
+            }
+            UiSurfaceKind::PanelSettings => {
+                let panel_id = self.settings_panel?;
+                let panel = self.panels.iter().find(|p| p.id == panel_id)?.clone();
+                let extras = self.extras_for(panel_id);
+                let buttons = build_settings_buttons(&panel, extras);
+                let (idx, action) = hit_test_buttons(&buttons, uv)?;
+                match action {
+                    SettingsAction::DragSlider(id, slider_kind) => {
+                        if held {
+                            let frac = buttons[idx].slider_fraction_from_uv(uv);
+                            self.apply_panel_slider(id, slider_kind, frac);
+                        }
+                    }
+                    other => {
+                        if clicked {
+                            self.execute_settings_action(other, head_pose);
+                        }
+                    }
                 }
                 Some(idx)
             }
             UiSurfaceKind::WristWatch => {
-                let buttons = build_wrist_buttons(
+                let buttons = build_wrist_watch_buttons(
                     self.visible,
                     self.keyboard_open,
-                    self.system_status.audio.muted,
-                    &self.panels,
+                    self.wrist_menu_open,
                 );
                 let (idx, action) = hit_test_buttons(&buttons, uv)?;
                 if clicked {
-                    self.execute_wrist_action(action, head_pose);
+                    match action {
+                        WristWatchAction::ToggleMasterVisible => self.toggle_visibility(head_pose),
+                        WristWatchAction::ToggleKeyboard => self.toggle_keyboard(head_pose),
+                        WristWatchAction::ToggleQuickMenu => {
+                            self.wrist_menu_open = !self.wrist_menu_open;
+                        }
+                    }
+                }
+                Some(idx)
+            }
+            UiSurfaceKind::WristMenu => {
+                let buttons = build_wrist_menu_buttons(
+                    self.system_status.audio.muted,
+                    self.system_status.audio.master_volume,
+                    self.metrics_open,
+                    self.global_settings_open,
+                    &self.panels,
+                );
+                let (idx, action) = hit_test_buttons(&buttons, uv)?;
+                match action {
+                    WristMenuAction::DragVolume => {
+                        if held {
+                            let frac = buttons[idx].slider_fraction_from_uv(uv);
+                            self.system_status.audio.master_volume = frac;
+                            self.system_status.audio.muted = false;
+                            if (frac - self.last_sent_volume).abs() >= 0.02 || clicked {
+                                self.last_sent_volume = frac;
+                                self.pending_packets.push(OverlayClientPacket::SetMasterVolume {
+                                    volume: frac,
+                                    muted: false,
+                                });
+                            }
+                        }
+                    }
+                    other => {
+                        if clicked {
+                            self.execute_wrist_menu_action(other, head_pose);
+                        }
+                    }
                 }
                 Some(idx)
             }
@@ -801,11 +1375,65 @@ impl OverlayManager {
                 Some(idx)
             }
             UiSurfaceKind::Keyboard => {
-                let buttons =
-                    build_keyboard_buttons(self.kb_shift, self.kb_ctrl, self.kb_alt, &self.ime_state);
+                let buttons = build_keyboard_buttons(
+                    self.kb_shift,
+                    self.kb_ctrl,
+                    self.kb_alt,
+                    self.keyboard_move_locked,
+                    &self.ime_state,
+                );
                 let (idx, action) = hit_test_buttons(&buttons, uv)?;
                 if clicked {
                     self.execute_keyboard_action(action);
+                }
+                Some(idx)
+            }
+            UiSurfaceKind::Metrics => {
+                let buttons = build_metrics_buttons(self.metrics_pinned);
+                let (idx, action) = hit_test_buttons(&buttons, uv)?;
+                if clicked {
+                    match action {
+                        MetricsAction::TogglePin => self.metrics_pinned = !self.metrics_pinned,
+                        MetricsAction::Close => self.metrics_open = false,
+                    }
+                }
+                Some(idx)
+            }
+            UiSurfaceKind::GlobalSettings => {
+                let buttons =
+                    build_global_settings_buttons(self.global_settings_tab, self.prefs);
+                let (idx, action) = hit_test_buttons(&buttons, uv)?;
+                match action {
+                    GlobalSettingsAction::DragSlider(kind) => {
+                        if held {
+                            let frac = buttons[idx].slider_fraction_from_uv(uv);
+                            match kind {
+                                GlobalSliderKind::PointerSmoothing => {
+                                    self.prefs.pointer_smoothing = frac * 0.80;
+                                }
+                                GlobalSliderKind::ScrollSpeed => {
+                                    self.prefs.scroll_speed = 0.10 + frac * 0.50;
+                                }
+                                GlobalSliderKind::WristScale => {
+                                    self.prefs.wrist_scale = 0.80 + frac * 0.50;
+                                }
+                                GlobalSliderKind::DefaultWidth => {
+                                    self.prefs.default_width_m = 0.80 + frac * 1.40;
+                                }
+                                GlobalSliderKind::KeyboardScale => {
+                                    self.prefs.keyboard_scale = 0.75 + frac * 0.55;
+                                }
+                                GlobalSliderKind::NotificationScale => {
+                                    self.prefs.notification_scale = 0.75 + frac * 0.55;
+                                }
+                            }
+                        }
+                    }
+                    other => {
+                        if clicked {
+                            self.execute_global_settings_action(other, head_pose);
+                        }
+                    }
                 }
                 Some(idx)
             }
@@ -813,46 +1441,65 @@ impl OverlayManager {
         }
     }
 
-    fn execute_toolbar_action(
-        &mut self,
-        action: ToolbarAction,
-        head_pose: Pose,
-        left_wrist: Option<Pose>,
-        right_wrist: Option<Pose>,
-    ) {
+    fn execute_toolbar_action(&mut self, action: ToolbarAction, head_pose: Pose) {
         match action {
-            ToolbarAction::CycleAnchor(id) => {
-                if let Some(panel) = self.panels.iter_mut().find(|p| p.id == id) {
-                    panel.anchor = match panel.anchor {
-                        OverlayAnchor::World => OverlayAnchor::Head,
-                        OverlayAnchor::Head => OverlayAnchor::LeftWrist,
-                        OverlayAnchor::LeftWrist => OverlayAnchor::RightWrist,
-                        OverlayAnchor::RightWrist => OverlayAnchor::World,
-                    };
-                    panel.local_pose = match panel.anchor {
-                        OverlayAnchor::World => spawn_pose_in_front_of_head(head_pose, 1.35),
-                        OverlayAnchor::Head => Pose {
-                            orientation: Quat::IDENTITY,
-                            position: Vec3::new(0.0, -0.05, -1.1),
-                        },
-                        OverlayAnchor::LeftWrist => {
-                            let _ = left_wrist;
-                            Pose {
-                                orientation: Quat::from_rotation_x(-0.6),
-                                position: Vec3::new(0.0, 0.16, -0.08),
-                            }
-                        }
-                        OverlayAnchor::RightWrist => {
-                            let _ = right_wrist;
-                            Pose {
-                                orientation: Quat::from_rotation_x(-0.6),
-                                position: Vec3::new(0.0, 0.16, -0.08),
-                            }
-                        }
-                    };
+            ToolbarAction::OpenSourcePicker(id) => {
+                if self.picker_mode == Some(PickerMode::SwitchPanelSource(id)) {
+                    self.picker_mode = None;
+                } else {
+                    self.settings_panel = None;
+                    self.picker_mode = Some(PickerMode::SwitchPanelSource(id));
+                    self.picker_page = 0;
+                    self.picker_pose = spawn_pose_in_front_of_head(head_pose, 0.95);
+                    self.pending_packets
+                        .push(OverlayClientPacket::RequestSources);
                 }
             }
-            ToolbarAction::ToggleCurve(id) => {
+            ToolbarAction::ToggleSettings(id) => {
+                if self.settings_panel == Some(id) {
+                    self.settings_panel = None;
+                } else {
+                    self.picker_mode = None;
+                    self.settings_panel = Some(id);
+                }
+            }
+            ToolbarAction::ClosePanel(id) => {
+                self.panels.retain(|p| p.id != id);
+                self.panel_extras.remove(&id);
+                self.panel_motion.remove(&id);
+                if self.settings_panel == Some(id) {
+                    self.settings_panel = None;
+                }
+                if self.focused_panel == Some(id) {
+                    self.focused_panel = self.panels.first().map(|p| p.id);
+                }
+                if self.panels.is_empty() {
+                    self.visible = false;
+                } else {
+                    self.sync_active_tiles();
+                }
+                self.update_streaming_state();
+            }
+        }
+    }
+
+    fn execute_settings_action(&mut self, action: SettingsAction, head_pose: Pose) {
+        match action {
+            SettingsAction::TogglePin(id) => {
+                let entry = self
+                    .panel_extras
+                    .entry(id)
+                    .or_insert_with(PanelUiExtras::new);
+                entry.pinned = !entry.pinned;
+            }
+            SettingsAction::ToggleMoveLock(id) => {
+                let entry = self
+                    .panel_extras
+                    .entry(id)
+                    .or_insert_with(PanelUiExtras::new);
+                entry.move_locked = !entry.move_locked;
+            }
+            SettingsAction::ToggleCurve(id) => {
                 if let Some(panel) = self.panels.iter_mut().find(|p| p.id == id) {
                     panel.shape = match panel.shape {
                         OverlayShape::Cylinder { .. } => OverlayShape::Quad,
@@ -863,73 +1510,122 @@ impl OverlayManager {
                     };
                 }
             }
-            ToolbarAction::ResizeDelta(id, delta) => {
-                if let Some(panel) = self.panels.iter_mut().find(|p| p.id == id) {
-                    panel.width_meters =
-                        (panel.width_meters + delta as f32 * 0.18).clamp(0.35, 3.5);
-                }
-            }
-            ToolbarAction::CycleOpacity(id) => {
-                if let Some(panel) = self.panels.iter_mut().find(|p| p.id == id) {
-                    panel.opacity = if panel.opacity > 0.92 {
-                        0.85
-                    } else if panel.opacity > 0.72 {
-                        0.65
-                    } else {
-                        1.0
-                    };
-                }
-            }
-            ToolbarAction::ToggleLock(id) => {
+            SettingsAction::ToggleBlockInput(id) => {
                 if let Some(panel) = self.panels.iter_mut().find(|p| p.id == id) {
                     panel.interactive = !panel.interactive;
                 }
             }
-            ToolbarAction::OpenSourcePicker(id) => {
-                self.picker_mode = Some(PickerMode::SwitchPanelSource(id));
-                self.picker_page = 0;
-                self.picker_pose = spawn_pose_in_front_of_head(head_pose, 0.95);
-                self.pending_packets
-                    .push(OverlayClientPacket::RequestSources);
-            }
-            ToolbarAction::ToggleKeyboard => {
-                self.toggle_keyboard(head_pose);
-            }
-            ToolbarAction::ClosePanel(id) => {
-                self.panels.retain(|p| p.id != id);
-                if self.focused_panel == Some(id) {
-                    self.focused_panel = self.panels.first().map(|p| p.id);
+            SettingsAction::SetAnchor(id, anchor) => {
+                if let Some(panel) = self.panels.iter_mut().find(|p| p.id == id)
+                    && panel.anchor != anchor
+                {
+                    panel.anchor = anchor;
+                    panel.local_pose = match anchor {
+                        OverlayAnchor::World => spawn_pose_in_front_of_head(head_pose, 1.35),
+                        OverlayAnchor::Head => Pose {
+                            orientation: Quat::IDENTITY,
+                            position: Vec3::new(0.0, -0.05, -1.1),
+                        },
+                        OverlayAnchor::LeftWrist | OverlayAnchor::RightWrist => Pose {
+                            orientation: Quat::from_rotation_x(-0.6),
+                            position: Vec3::new(0.0, 0.16, -0.08),
+                        },
+                    };
                 }
-                if self.panels.is_empty() {
-                    self.visible = false;
-                    self.pending_packets
-                        .push(OverlayClientPacket::SetStreamingActive(false));
-                } else {
-                    self.sync_active_tiles();
+            }
+            SettingsAction::DragSlider(_, _) => {}
+        }
+    }
+
+    fn apply_panel_slider(&mut self, id: OverlayId, kind: PanelSliderKind, frac: f32) {
+        let f = frac.clamp(0.0, 1.0);
+        match kind {
+            PanelSliderKind::Size => {
+                if let Some(panel) = self.panels.iter_mut().find(|p| p.id == id) {
+                    panel.width_meters = 0.4 + f * 2.6;
+                }
+            }
+            PanelSliderKind::Opacity => {
+                if let Some(panel) = self.panels.iter_mut().find(|p| p.id == id) {
+                    panel.opacity = 0.25 + f * 0.75;
+                }
+            }
+            PanelSliderKind::Brightness => {
+                let entry = self
+                    .panel_extras
+                    .entry(id)
+                    .or_insert_with(PanelUiExtras::new);
+                entry.brightness = 0.4 + f * 0.6;
+            }
+            PanelSliderKind::Curvature => {
+                if let Some(panel) = self.panels.iter_mut().find(|p| p.id == id) {
+                    if !self.supports_cylinder || f < 0.04 {
+                        panel.shape = OverlayShape::Quad;
+                    } else {
+                        let radius = (4.5 - f * 3.7).clamp(0.8, 4.5);
+                        panel.shape = OverlayShape::Cylinder { radius };
+                    }
                 }
             }
         }
     }
 
-    fn execute_wrist_action(&mut self, action: WristAction, head_pose: Pose) {
+    fn execute_wrist_menu_action(&mut self, action: WristMenuAction, head_pose: Pose) {
         match action {
-            WristAction::ToggleMasterVisible => self.toggle_visibility(head_pose),
-            WristAction::OpenAddPanelPicker => {
-                self.picker_mode = Some(PickerMode::AddNewPanel);
-                self.picker_page = 0;
-                self.picker_pose = spawn_pose_in_front_of_head(head_pose, 0.95);
-                self.pending_packets
-                    .push(OverlayClientPacket::RequestSources);
+            WristMenuAction::OpenAddPanelPicker => {
+                if self.picker_mode == Some(PickerMode::AddNewPanel) {
+                    self.picker_mode = None;
+                } else {
+                    self.settings_panel = None;
+                    self.picker_mode = Some(PickerMode::AddNewPanel);
+                    self.picker_page = 0;
+                    self.picker_pose = spawn_pose_in_front_of_head(head_pose, 0.95);
+                    self.pending_packets
+                        .push(OverlayClientPacket::RequestSources);
+                }
             }
-            WristAction::ToggleKeyboard => self.toggle_keyboard(head_pose),
-            WristAction::RecenterWorldPanels => {
+            WristMenuAction::RecenterWorldPanels => {
                 if !self.visible {
                     self.toggle_visibility(head_pose);
                 } else {
                     self.recenter_world_panels(head_pose);
                 }
             }
-            WristAction::ToggleMute => {
+            WristMenuAction::ToggleMetrics => {
+                self.metrics_open = !self.metrics_open;
+                if self.metrics_open {
+                    let mut p = spawn_pose_in_front_of_head(head_pose, 0.92);
+                    p.position += p.orientation * Vec3::new(-0.22, 0.08, 0.0);
+                    p.orientation = face_viewer_horizon_level(p.position, head_pose.position);
+                    self.metrics_pose = p;
+                }
+            }
+            WristMenuAction::ToggleGlobalSettings => {
+                self.global_settings_open = !self.global_settings_open;
+                if self.global_settings_open {
+                    let mut p = spawn_pose_in_front_of_head(head_pose, 0.92);
+                    p.position += p.orientation * Vec3::new(0.22, 0.04, 0.0);
+                    p.orientation = face_viewer_horizon_level(p.position, head_pose.position);
+                    self.global_settings_pose = p;
+                }
+            }
+            WristMenuAction::SaveLayout => {
+                if let Some(dir) = &self.storage_dir {
+                    storage::save_layout(dir, &self.panels);
+                    storage::save_prefs(dir, &self.prefs);
+                }
+            }
+            WristMenuAction::CloseAllPanels => {
+                self.panels.clear();
+                self.panel_extras.clear();
+                self.panel_motion.clear();
+                self.focused_panel = None;
+                self.settings_panel = None;
+                self.picker_mode = None;
+                self.visible = false;
+                self.update_streaming_state();
+            }
+            WristMenuAction::ToggleMute => {
                 let muted = !self.system_status.audio.muted;
                 self.system_status.audio.muted = muted;
                 self.pending_packets
@@ -938,86 +1634,72 @@ impl OverlayManager {
                         muted,
                     });
             }
-            WristAction::VolumeDelta(step) => {
-                let vol = (self.system_status.audio.master_volume + step as f32 * 0.1).clamp(0.0, 1.0);
-                self.system_status.audio.master_volume = vol;
-                self.system_status.audio.muted = false;
-                self.pending_packets
-                    .push(OverlayClientPacket::SetMasterVolume {
-                        volume: vol,
-                        muted: false,
-                    });
-            }
-            WristAction::FocusPanel(id) => {
+            WristMenuAction::DragVolume => {}
+            WristMenuAction::FocusPanel(id) => {
                 self.focused_panel = Some(id);
                 if let Some(p) = self.panels.iter_mut().find(|p| p.id == id) {
                     p.visible = true;
                 }
                 if !self.visible {
                     self.visible = true;
-                    self.pending_packets
-                        .push(OverlayClientPacket::SetStreamingActive(true));
                 }
                 self.sync_active_tiles();
+                self.update_streaming_state();
             }
-            WristAction::SaveLayout => {
-                if let Some(dir) = &self.storage_dir {
-                    storage::save_layout(dir, &self.panels);
+        }
+    }
+
+    fn execute_global_settings_action(
+        &mut self,
+        action: GlobalSettingsAction,
+        head_pose: Pose,
+    ) {
+        match action {
+            GlobalSettingsAction::SelectTab(tab) => self.global_settings_tab = tab,
+            GlobalSettingsAction::SetDominantHand(h) => self.prefs.dominant_hand = h,
+            GlobalSettingsAction::SetRightClickMode(m) => self.prefs.right_click_mode = m,
+            GlobalSettingsAction::SetReducedMotion(r) => self.prefs.reduced_motion = r,
+            GlobalSettingsAction::SetGlanceSensitivity(s) => self.prefs.glance_sensitivity = s,
+            GlobalSettingsAction::SetDefaultCurved(c) => self.prefs.default_curved = c,
+            GlobalSettingsAction::SetMaxFps(fps) => {
+                self.prefs.max_fps = fps;
+                if self.streaming_active {
+                    self.sync_active_tiles();
                 }
             }
-            WristAction::RefreshSources => {
-                self.pending_packets
-                    .push(OverlayClientPacket::RequestSources);
+            GlobalSettingsAction::SetKeyboardAutoHide(v) => self.prefs.keyboard_auto_hide = v,
+            GlobalSettingsAction::ToggleKeyboardNow => self.toggle_keyboard(head_pose),
+            GlobalSettingsAction::SetNotificationsEnabled(e) => {
+                self.prefs.notifications_enabled = e;
             }
+            GlobalSettingsAction::SetNotificationPos(p) => self.prefs.notification_pos = p,
+            GlobalSettingsAction::SetLowBatteryWarn(pct) => {
+                self.prefs.low_battery_warn_pct = pct;
+                self.low_battery_alerted = false;
+            }
+            GlobalSettingsAction::SendTestNotification => {
+                self.push_local_notification(
+                    "ALVR Overlay",
+                    "Test Notification",
+                    "Toast placement and motion preview",
+                );
+            }
+            GlobalSettingsAction::SaveNow => {
+                if let Some(dir) = &self.storage_dir {
+                    storage::save_layout(dir, &self.panels);
+                    storage::save_prefs(dir, &self.prefs);
+                }
+            }
+            GlobalSettingsAction::Close => self.global_settings_open = false,
+            GlobalSettingsAction::DragSlider(_) => {}
+        }
+        if let Some(dir) = &self.storage_dir {
+            storage::save_prefs(dir, &self.prefs);
         }
     }
 
     fn execute_picker_action(&mut self, action: PickerAction, head_pose: Pose) {
         match action {
-            PickerAction::SelectSource(source_id) => {
-                match self.picker_mode {
-                    Some(PickerMode::AddNewPanel) => {
-                        if self.panels.len() < MAX_PANELS {
-                            let id = OverlayId(self.next_overlay_id);
-                            self.next_overlay_id += 1;
-                            let mut pose = spawn_pose_in_front_of_head(head_pose, 1.35);
-                            let shift = (self.panels.len() as f32) * 0.45;
-                            pose.position += pose.orientation * Vec3::new(shift, 0.0, 0.0);
-                            pose.orientation =
-                                face_viewer_horizon_level(pose.position, head_pose.position);
-
-                            self.panels.push(OverlayPanelConfig {
-                                id,
-                                source_id,
-                                visible: true,
-                                anchor: OverlayAnchor::World,
-                                local_pose: pose,
-                                width_meters: 1.15,
-                                shape: if self.supports_cylinder {
-                                    OverlayShape::Cylinder { radius: 1.8 }
-                                } else {
-                                    OverlayShape::Quad
-                                },
-                                opacity: 1.0,
-                                interactive: true,
-                            });
-                            self.focused_panel = Some(id);
-                        }
-                    }
-                    Some(PickerMode::SwitchPanelSource(panel_id)) => {
-                        if let Some(panel) = self.panels.iter_mut().find(|p| p.id == panel_id) {
-                            panel.source_id = source_id;
-                            panel.visible = true;
-                        }
-                    }
-                    None => {}
-                }
-                self.picker_mode = None;
-                self.visible = true;
-                self.sync_active_tiles();
-                self.pending_packets
-                    .push(OverlayClientPacket::SetStreamingActive(true));
-            }
             PickerAction::Refresh => {
                 self.pending_packets
                     .push(OverlayClientPacket::RequestSources);
@@ -1026,11 +1708,48 @@ impl OverlayManager {
                 self.picker_page = self.picker_page.saturating_sub(1);
             }
             PickerAction::NextPage => {
-                let max_page = self.available_sources.len().saturating_sub(1) / 6;
-                self.picker_page = (self.picker_page + 1).min(max_page);
+                self.picker_page = self.picker_page.saturating_add(1);
             }
             PickerAction::Close => {
                 self.picker_mode = None;
+            }
+            PickerAction::SelectSource(source_id) => {
+                let mode = self.picker_mode.take();
+                match mode {
+                    Some(PickerMode::AddNewPanel) => {
+                        if self.panels.len() < MAX_PANELS {
+                            let id = OverlayId(self.next_overlay_id);
+                            self.next_overlay_id += 1;
+                            let mut pose = spawn_pose_in_front_of_head(head_pose, 1.35);
+                            let offset = (self.panels.len() as f32) * 0.16;
+                            pose.position += pose.orientation * Vec3::new(offset, 0.0, 0.0);
+                            pose.orientation =
+                                face_viewer_horizon_level(pose.position, head_pose.position);
+                            self.panels.push(OverlayPanelConfig {
+                                id,
+                                source_id,
+                                visible: true,
+                                anchor: OverlayAnchor::World,
+                                local_pose: pose,
+                                width_meters: self.prefs.default_width_m,
+                                shape: self.default_panel_shape(),
+                                opacity: 1.0,
+                                interactive: true,
+                            });
+                            self.focused_panel = Some(id);
+                            self.visible = true;
+                            self.sync_active_tiles();
+                            self.update_streaming_state();
+                        }
+                    }
+                    Some(PickerMode::SwitchPanelSource(panel_id)) => {
+                        if let Some(p) = self.panels.iter_mut().find(|p| p.id == panel_id) {
+                            p.source_id = source_id;
+                            self.sync_active_tiles();
+                        }
+                    }
+                    None => {}
+                }
             }
         }
     }
@@ -1096,12 +1815,39 @@ impl OverlayManager {
                     self.kb_ctrl = false;
                 }
             }
+            KeyboardAction::ShortcutCopy => {
+                for (vk, pressed) in [
+                    (0x11, true),
+                    (b'C' as u16, true),
+                    (b'C' as u16, false),
+                    (0x11, false),
+                ] {
+                    self.pending_packets
+                        .push(OverlayClientPacket::Key(OverlayKeyEvent::VirtualKey {
+                            vk,
+                            pressed,
+                        }));
+                }
+            }
+            KeyboardAction::ShortcutPaste => {
+                for (vk, pressed) in [
+                    (0x11, true),
+                    (b'V' as u16, true),
+                    (b'V' as u16, false),
+                    (0x11, false),
+                ] {
+                    self.pending_packets
+                        .push(OverlayClientPacket::Key(OverlayKeyEvent::VirtualKey {
+                            vk,
+                            pressed,
+                        }));
+                }
+            }
             KeyboardAction::ToggleShift => self.kb_shift = !self.kb_shift,
             KeyboardAction::ToggleCtrl => self.kb_ctrl = !self.kb_ctrl,
             KeyboardAction::ToggleAlt => self.kb_alt = !self.kb_alt,
+            KeyboardAction::ToggleMoveLock => self.keyboard_move_locked = !self.keyboard_move_locked,
             KeyboardAction::ToggleIme => {
-                // Alt + Grave (`VK_OEM_3 = 0xC0`) toggles Microsoft IME / Google Japanese Input
-                // reliably across both JIS 106/109 and ANSI 101/104 Windows keyboard layouts.
                 for (vk, pressed) in [(0x12, true), (0xC0, true), (0xC0, false), (0x12, false)] {
                     self.pending_packets
                         .push(OverlayClientPacket::Key(OverlayKeyEvent::VirtualKey {
@@ -1138,34 +1884,50 @@ impl OverlayManager {
     fn toggle_keyboard(&mut self, head_pose: Pose) {
         self.keyboard_open = !self.keyboard_open;
         if self.keyboard_open {
-            let mut base = spawn_pose_in_front_of_head(head_pose, 0.82);
+            let mut base = spawn_pose_in_front_of_head(head_pose, 0.80);
             base.position.y -= 0.24;
-            base.orientation =
-                (face_viewer_horizon_level(base.position, head_pose.position) * Quat::from_rotation_x(-0.28))
-                    .normalize();
+            base.orientation = (face_viewer_horizon_level(base.position, head_pose.position)
+                * Quat::from_rotation_x(-0.28))
+            .normalize();
             self.keyboard_pose = base;
         }
     }
 
     pub fn render_panels(
-        &self,
+        &mut self,
         head_pose: Pose,
         left_wrist: Option<Pose>,
         right_wrist: Option<Pose>,
     ) -> Vec<RenderOverlayPanel> {
-        if !self.visible {
-            return Vec::new();
-        }
-        let Some(layout) = &self.atlas_layout else {
+        let Some(layout) = self.atlas_layout.clone() else {
             return Vec::new();
         };
 
+        let now = Instant::now();
+        let reduced = self.prefs.reduced_motion;
         let mut out = Vec::with_capacity(self.panels.len());
-        for panel in self.panels.iter().filter(|p| p.visible) {
+
+        for panel in &self.panels {
+            let want_shown = self.panel_want_shown(panel);
+            let ch = self
+                .panel_motion
+                .entry(panel.id)
+                .or_insert_with(|| MotionChannel::new(MotionSpec::DESKTOP_PANEL));
+            let progress = if reduced {
+                ch.snap(want_shown, now);
+                ch.eased()
+            } else {
+                ch.update(now, want_shown)
+            };
+            if !ch.is_visible() || progress <= 0.005 {
+                continue;
+            }
+            let spec = ch.spec();
+
             let Some(tile) = layout.tiles.iter().find(|t| t.overlay_id == panel.id) else {
                 continue;
             };
-            let Some(screen_center_pose) = resolve_panel_world_pose(
+            let Some(base_pose) = resolve_panel_world_pose(
                 panel.anchor,
                 panel.local_pose,
                 head_pose,
@@ -1174,18 +1936,27 @@ impl OverlayManager {
             ) else {
                 continue;
             };
-            let size_meters = panel_size_meters(panel.width_meters, tile.source_resolution);
+            let base_size = panel_size_meters(panel.width_meters, tile.source_resolution);
+            let (pose, size, opacity) = apply_origin_motion(
+                base_pose,
+                base_size,
+                panel.opacity.clamp(0.25, 1.0),
+                progress,
+                spec,
+            );
             let hovered = self
                 .hovered_panel
                 .iter()
                 .any(|h| h.is_some_and(|(id, _)| id == panel.id));
+            let extras = self.extras_for(panel.id);
 
             out.push(RenderOverlayPanel {
                 id: panel.id,
-                screen_center_pose,
-                size_meters,
+                screen_center_pose: pose,
+                size_meters: size,
                 shape: panel.shape,
-                opacity: panel.opacity.clamp(0.0, 1.0),
+                opacity,
+                brightness: extras.brightness.clamp(0.4, 1.0),
                 atlas_rect: tile.atlas_rect,
                 hovered,
             });
@@ -1193,7 +1964,7 @@ impl OverlayManager {
         out
     }
 
-    /// Produces active overlay UI Quad surfaces, rasterizing RGBA pixels ONLY when dirty.
+    /// Produces active + exiting animated overlay UI Quad surfaces, rasterizing RGBA ONLY when dirty.
     pub fn render_ui_surfaces(
         &mut self,
         head_pose: Pose,
@@ -1203,121 +1974,283 @@ impl OverlayManager {
         let now = Instant::now();
         let mut surfaces = Vec::new();
 
+        let hovered_snapshot = self.hovered_ui;
         let hover_for = |kind: UiSurfaceKind| -> Option<usize> {
-            self.hovered_ui
+            hovered_snapshot
                 .iter()
                 .flatten()
                 .find(|(k, _)| *k == kind)
                 .and_then(|(_, idx)| *idx)
         };
 
-        // 1. Per-panel floating toolbar
-        if let Some((panel_id, pose)) = self.toolbar_pose_for_focused(head_pose, left_wrist, right_wrist)
-            && let Some(panel) = self.panels.iter().find(|p| p.id == panel_id)
+        // 1. Panel Control Rail
+        let rail_info = self.toolbar_pose_for_focused(head_pose, left_wrist, right_wrist);
+        if let Some((_, p)) = rail_info {
+            self.last_ui_poses.insert(UiSurfaceKind::Toolbar, p);
+        }
+        let (p_rail, vis_rail, spec_rail) =
+            self.tick_ui_motion(UiSurfaceKind::Toolbar, now, rail_info.is_some());
+        if vis_rail
+            && p_rail > 0.005
+            && let Some(&base_pose) = self.last_ui_poses.get(&UiSurfaceKind::Toolbar)
         {
-            let hovered = hover_for(UiSurfaceKind::Toolbar);
-            let sig = hash_values(&[
-                panel.id.0 as u64,
-                panel.anchor as u64,
-                matches!(panel.shape, OverlayShape::Cylinder { .. }) as u64,
-                (panel.opacity * 100.0) as u64,
-                panel.interactive as u64,
-                hovered.map_or(999, |i| i as u64),
-            ]);
-            let updated_rgba = if sig != self.last_toolbar_sig {
-                self.last_toolbar_sig = sig;
-                let buttons = build_toolbar_buttons(panel);
-                Some(render_toolbar(panel, &buttons, hovered))
+            let updated_rgba = if let Some((panel_id, _)) = rail_info
+                && let Some(panel) = self.panels.iter().find(|p| p.id == panel_id)
+            {
+                let (title, tag) = self.source_labels_for(&panel.source_id);
+                let extras = self.extras_for(panel_id);
+                let settings_open = self.settings_panel == Some(panel_id);
+                let hovered = hover_for(UiSurfaceKind::Toolbar);
+                let sig = hash_values(&[
+                    panel.id.0 as u64,
+                    hash_str(&title),
+                    hash_str(&tag),
+                    extras.pinned as u64,
+                    settings_open as u64,
+                    hovered.map_or(999, |i| i as u64),
+                ]);
+                if sig != self.last_toolbar_sig {
+                    self.last_toolbar_sig = sig;
+                    let buttons =
+                        build_toolbar_buttons(panel, &title, &tag, extras.pinned, settings_open);
+                    Some(render_toolbar(&buttons, hovered))
+                } else {
+                    None
+                }
             } else {
                 None
             };
+            let (pose, size, opacity) =
+                apply_origin_motion(base_pose, TOOLBAR_SIZE_M, 1.0, p_rail, spec_rail);
             surfaces.push(RenderUiSurface {
                 kind: UiSurfaceKind::Toolbar,
                 pose,
-                size_meters: TOOLBAR_SIZE_M,
+                size_meters: size,
+                opacity,
                 texture_size: UVec2::new(TOOLBAR_TEX_W, TOOLBAR_TEX_H),
                 updated_rgba,
             });
         }
 
-        // 2. Left-Wrist Watch & Quick Menu
-        if self.wrist_watch_visible(now)
-            && let Some(pose) = self.wrist_watch_pose(head_pose, left_wrist)
+        // 2. Two-Column Panel Inspector Popover
+        let settings_info = self.settings_popover_pose(head_pose, left_wrist, right_wrist);
+        if let Some((_, p)) = settings_info {
+            self.last_ui_poses.insert(UiSurfaceKind::PanelSettings, p);
+        }
+        let (p_set, vis_set, spec_set) =
+            self.tick_ui_motion(UiSurfaceKind::PanelSettings, now, settings_info.is_some());
+        if vis_set
+            && p_set > 0.005
+            && let Some(&base_pose) = self.last_ui_poses.get(&UiSurfaceKind::PanelSettings)
+        {
+            let updated_rgba = if let Some((panel_id, _)) = settings_info
+                && let Some(panel) = self.panels.iter().find(|p| p.id == panel_id)
+            {
+                let extras = self.extras_for(panel_id);
+                let hovered = hover_for(UiSurfaceKind::PanelSettings);
+                let curve_bucket = match panel.shape {
+                    OverlayShape::Quad => 0u64,
+                    OverlayShape::Cylinder { radius } => (radius * 100.0) as u64,
+                };
+                let sig = hash_values(&[
+                    panel.id.0 as u64,
+                    extras.pinned as u64,
+                    extras.move_locked as u64,
+                    (extras.brightness * 100.0) as u64,
+                    panel.anchor as u64,
+                    panel.interactive as u64,
+                    (panel.width_meters * 100.0) as u64,
+                    (panel.opacity * 100.0) as u64,
+                    curve_bucket,
+                    hovered.map_or(999, |i| i as u64),
+                ]);
+                if sig != self.last_settings_sig {
+                    self.last_settings_sig = sig;
+                    let buttons = build_settings_buttons(panel, extras);
+                    Some(render_panel_settings(&buttons, hovered))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let (pose, size, opacity) =
+                apply_origin_motion(base_pose, SETTINGS_SIZE_M, 1.0, p_set, spec_set);
+            surfaces.push(RenderUiSurface {
+                kind: UiSurfaceKind::PanelSettings,
+                pose,
+                size_meters: size,
+                opacity,
+                texture_size: UVec2::new(SETTINGS_TEX_W, SETTINGS_TEX_H),
+                updated_rgba,
+            });
+        }
+
+        // 3. Ultra-Compact Single-Pill Wrist Watch
+        let watch_size = self.watch_size_m();
+        let wmenu_size = self.wrist_menu_size_m();
+        let kb_size = self.keyboard_size_m();
+        let notif_size = self.notif_size_m();
+        let watch_pose_live = self.wrist_watch_pose(head_pose, left_wrist, right_wrist);
+        if let Some(p) = watch_pose_live {
+            self.last_ui_poses.insert(UiSurfaceKind::WristWatch, p);
+        }
+        let want_watch = self.wrist_watch_wanted(now) && watch_pose_live.is_some();
+        let (p_watch, vis_watch, spec_watch) =
+            self.tick_ui_motion(UiSurfaceKind::WristWatch, now, want_watch);
+        if vis_watch
+            && p_watch > 0.005
+            && let Some(&base_pose) = self.last_ui_poses.get(&UiSurfaceKind::WristWatch)
         {
             let hovered = hover_for(UiSurfaceKind::WristWatch);
+            let session_mins = now.saturating_duration_since(self.session_start).as_secs() / 60;
             let sig = hash_values(&[
                 self.visible as u64,
                 self.keyboard_open as u64,
-                self.system_status.audio.muted as u64,
-                (self.system_status.audio.master_volume * 100.0) as u64,
+                self.wrist_menu_open as u64,
                 self.hmd_battery_percent.unwrap_or(255) as u64,
-                self.system_status.pc_battery_percent.unwrap_or(255) as u64,
-                self.panels.len() as u64,
+                session_mins,
                 hash_str(&self.system_status.local_time_hhmm),
                 hovered.map_or(999, |i| i as u64),
             ]);
             let updated_rgba = if sig != self.last_wrist_sig {
                 self.last_wrist_sig = sig;
-                let buttons = build_wrist_buttons(
+                let buttons = build_wrist_watch_buttons(
                     self.visible,
                     self.keyboard_open,
-                    self.system_status.audio.muted,
-                    &self.panels,
+                    self.wrist_menu_open,
                 );
                 Some(render_wrist_watch(
                     &self.system_status,
                     self.hmd_battery_percent,
+                    session_mins * 60,
                     &buttons,
                     hovered,
                 ))
             } else {
                 None
             };
+            let (pose, size, opacity) =
+                apply_origin_motion(base_pose, watch_size, 1.0, p_watch, spec_watch);
             surfaces.push(RenderUiSurface {
                 kind: UiSurfaceKind::WristWatch,
                 pose,
-                size_meters: WRIST_SIZE_M,
+                size_meters: size,
+                opacity,
                 texture_size: UVec2::new(WRIST_TEX_W, WRIST_TEX_H),
                 updated_rgba,
             });
         }
 
-        // 3. Source Picker (Monitors + WGC Windows)
-        if let Some(mode) = self.picker_mode {
-            let hovered = hover_for(UiSurfaceKind::SourcePicker);
-            let title = match mode {
-                PickerMode::AddNewPanel => "Add Monitor / Window Panel",
-                PickerMode::SwitchPanelSource(_) => "Switch Panel Source",
-            };
+        // 4. Origin-Aware Wrist Quick Menu Popover
+        if let Some(wp) = watch_pose_live {
+            self.last_ui_poses
+                .insert(UiSurfaceKind::WristMenu, self.wrist_menu_pose(wp));
+        }
+        let want_wmenu = want_watch && self.wrist_menu_open;
+        let (p_wmenu, vis_wmenu, spec_wmenu) =
+            self.tick_ui_motion(UiSurfaceKind::WristMenu, now, want_wmenu);
+        if vis_wmenu
+            && p_wmenu > 0.005
+            && let Some(&base_pose) = self.last_ui_poses.get(&UiSurfaceKind::WristMenu)
+        {
+            let hovered = hover_for(UiSurfaceKind::WristMenu);
             let sig = hash_values(&[
-                self.picker_page as u64,
-                self.available_sources.len() as u64,
-                hash_str(title),
+                self.system_status.audio.muted as u64,
+                (self.system_status.audio.master_volume * 100.0) as u64,
+                self.system_status.pc_battery_percent.unwrap_or(255) as u64,
+                self.metrics_open as u64,
+                self.global_settings_open as u64,
+                self.panels.len() as u64,
                 hovered.map_or(999, |i| i as u64),
             ]);
-            let updated_rgba = if sig != self.last_picker_sig {
-                self.last_picker_sig = sig;
-                let buttons = build_picker_buttons(&self.available_sources, self.picker_page);
-                Some(render_source_picker(title, &buttons, hovered))
+            let updated_rgba = if sig != self.last_wrist_menu_sig {
+                self.last_wrist_menu_sig = sig;
+                let buttons = build_wrist_menu_buttons(
+                    self.system_status.audio.muted,
+                    self.system_status.audio.master_volume,
+                    self.metrics_open,
+                    self.global_settings_open,
+                    &self.panels,
+                );
+                Some(render_wrist_menu(&self.system_status, &buttons, hovered))
             } else {
                 None
             };
+            let (pose, size, opacity) =
+                apply_origin_motion(base_pose, wmenu_size, 1.0, p_wmenu, spec_wmenu);
+            surfaces.push(RenderUiSurface {
+                kind: UiSurfaceKind::WristMenu,
+                pose,
+                size_meters: size,
+                opacity,
+                texture_size: UVec2::new(WRIST_MENU_TEX_W, WRIST_MENU_TEX_H),
+                updated_rgba,
+            });
+        }
+
+        // 5. Source Picker Popover
+        let picker_pose = self.picker_effective_pose(head_pose, left_wrist, right_wrist);
+        if let Some(p) = picker_pose {
+            self.last_ui_poses.insert(UiSurfaceKind::SourcePicker, p);
+        }
+        let (p_pick, vis_pick, spec_pick) =
+            self.tick_ui_motion(UiSurfaceKind::SourcePicker, now, picker_pose.is_some());
+        if vis_pick
+            && p_pick > 0.005
+            && let Some(&base_pose) = self.last_ui_poses.get(&UiSurfaceKind::SourcePicker)
+        {
+            let updated_rgba = if let Some(mode) = self.picker_mode {
+                let hovered = hover_for(UiSurfaceKind::SourcePicker);
+                let title = match mode {
+                    PickerMode::AddNewPanel => "Add Monitor / Window",
+                    PickerMode::SwitchPanelSource(_) => "Select Monitor / Window",
+                };
+                let sig = hash_values(&[
+                    self.picker_page as u64,
+                    self.available_sources.len() as u64,
+                    hash_str(title),
+                    hovered.map_or(999, |i| i as u64),
+                ]);
+                if sig != self.last_picker_sig {
+                    self.last_picker_sig = sig;
+                    let buttons = build_picker_buttons(&self.available_sources, self.picker_page);
+                    Some(render_source_picker(title, &buttons, hovered))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let (pose, size, opacity) =
+                apply_origin_motion(base_pose, PICKER_SIZE_M, 1.0, p_pick, spec_pick);
             surfaces.push(RenderUiSurface {
                 kind: UiSurfaceKind::SourcePicker,
-                pose: self.picker_pose,
-                size_meters: PICKER_SIZE_M,
+                pose,
+                size_meters: size,
+                opacity,
                 texture_size: UVec2::new(PICKER_TEX_W, PICKER_TEX_H),
                 updated_rgba,
             });
         }
 
-        // 4. Virtual Keyboard + Japanese IME Candidate Bar
+        // 6. Full-Layout Virtual Keyboard
         if self.keyboard_open {
+            self.last_ui_poses
+                .insert(UiSurfaceKind::Keyboard, self.keyboard_pose);
+        }
+        let (p_kb, vis_kb, spec_kb) =
+            self.tick_ui_motion(UiSurfaceKind::Keyboard, now, self.keyboard_open);
+        if vis_kb
+            && p_kb > 0.005
+            && let Some(&base_pose) = self.last_ui_poses.get(&UiSurfaceKind::Keyboard)
+        {
             let hovered = hover_for(UiSurfaceKind::Keyboard);
             let sig = hash_values(&[
                 self.kb_shift as u64,
                 self.kb_ctrl as u64,
                 self.kb_alt as u64,
+                self.keyboard_move_locked as u64,
                 self.ime_state.is_open as u64,
                 self.ime_state.selected_index as u64,
                 hash_str(&self.ime_state.composition),
@@ -1330,22 +2263,141 @@ impl OverlayManager {
                     self.kb_shift,
                     self.kb_ctrl,
                     self.kb_alt,
+                    self.keyboard_move_locked,
                     &self.ime_state,
                 );
                 Some(render_keyboard(&self.ime_state, &buttons, hovered))
             } else {
                 None
             };
+            let (pose, size, opacity) =
+                apply_origin_motion(base_pose, kb_size, 1.0, p_kb, spec_kb);
             surfaces.push(RenderUiSurface {
                 kind: UiSurfaceKind::Keyboard,
-                pose: self.keyboard_pose,
-                size_meters: KEYBOARD_SIZE_M,
+                pose,
+                size_meters: size,
+                opacity,
                 texture_size: UVec2::new(KEYBOARD_TEX_W, KEYBOARD_TEX_H),
                 updated_rgba,
             });
         }
 
-        // 5. Latest active Windows Toast Notification
+        // 7. ALVR Live Telemetry & Statistics Panel
+        let want_metrics = self.metrics_open && (self.visible || self.metrics_pinned);
+        if want_metrics {
+            self.last_ui_poses
+                .insert(UiSurfaceKind::Metrics, self.metrics_pose);
+        }
+        let (p_met, vis_met, spec_met) =
+            self.tick_ui_motion(UiSurfaceKind::Metrics, now, want_metrics);
+        if vis_met
+            && p_met > 0.005
+            && let Some(&base_pose) = self.last_ui_poses.get(&UiSurfaceKind::Metrics)
+        {
+            let hovered = hover_for(UiSurfaceKind::Metrics);
+            let atlas_res = self
+                .atlas_layout
+                .as_ref()
+                .map_or(UVec2::ZERO, |l| l.atlas_resolution);
+            let sig = hash_values(&[
+                self.metrics_pinned as u64,
+                (self.latest_metrics.total_latency_ms * 10.0) as u64,
+                (self.latest_metrics.client_fps * 10.0) as u64,
+                (self.latest_metrics.video_bitrate_mbps * 10.0) as u64,
+                self.latest_metrics.video_packets_per_sec as u64,
+                self.latency_history.len() as u64,
+                self.hmd_battery_percent.unwrap_or(255) as u64,
+                self.panels.len() as u64,
+                hovered.map_or(999, |i| i as u64),
+            ]);
+            let updated_rgba = if sig != self.last_metrics_sig {
+                self.last_metrics_sig = sig;
+                let lat_vec: Vec<f32> = self.latency_history.iter().copied().collect();
+                let fps_vec: Vec<f32> = self.fps_history.iter().copied().collect();
+                let buttons = build_metrics_buttons(self.metrics_pinned);
+                Some(render_metrics_panel(
+                    &self.latest_metrics,
+                    &lat_vec,
+                    &fps_vec,
+                    self.hmd_battery_percent,
+                    self.system_status.pc_battery_percent,
+                    atlas_res,
+                    self.panels.len(),
+                    &buttons,
+                    hovered,
+                ))
+            } else {
+                None
+            };
+            let (pose, size, opacity) =
+                apply_origin_motion(base_pose, METRICS_SIZE_M, 1.0, p_met, spec_met);
+            surfaces.push(RenderUiSurface {
+                kind: UiSurfaceKind::Metrics,
+                pose,
+                size_meters: size,
+                opacity,
+                texture_size: UVec2::new(METRICS_TEX_W, METRICS_TEX_H),
+                updated_rgba,
+            });
+        }
+
+        // 8. Global Overlay Settings Panel
+        if self.global_settings_open {
+            self.last_ui_poses
+                .insert(UiSurfaceKind::GlobalSettings, self.global_settings_pose);
+        }
+        let (p_gs, vis_gs, spec_gs) =
+            self.tick_ui_motion(UiSurfaceKind::GlobalSettings, now, self.global_settings_open);
+        if vis_gs
+            && p_gs > 0.005
+            && let Some(&base_pose) = self.last_ui_poses.get(&UiSurfaceKind::GlobalSettings)
+        {
+            let hovered = hover_for(UiSurfaceKind::GlobalSettings);
+            let sig = hash_values(&[
+                self.global_settings_tab as u64,
+                self.prefs.dominant_hand as u64,
+                self.prefs.right_click_mode as u64,
+                self.prefs.reduced_motion as u64,
+                (self.prefs.pointer_smoothing * 100.0) as u64,
+                (self.prefs.scroll_speed * 100.0) as u64,
+                self.prefs.glance_sensitivity as u64,
+                (self.prefs.wrist_scale * 100.0) as u64,
+                self.prefs.default_curved as u64,
+                (self.prefs.default_width_m * 100.0) as u64,
+                self.prefs.max_fps as u64,
+                (self.prefs.keyboard_scale * 100.0) as u64,
+                self.prefs.keyboard_auto_hide as u64,
+                self.prefs.notifications_enabled as u64,
+                (self.prefs.notification_scale * 100.0) as u64,
+                self.prefs.notification_pos as u64,
+                self.prefs.low_battery_warn_pct as u64,
+                hovered.map_or(999, |i| i as u64),
+            ]);
+            let updated_rgba = if sig != self.last_global_settings_sig {
+                self.last_global_settings_sig = sig;
+                let buttons =
+                    build_global_settings_buttons(self.global_settings_tab, self.prefs);
+                Some(render_global_settings(
+                    self.global_settings_tab,
+                    &buttons,
+                    hovered,
+                ))
+            } else {
+                None
+            };
+            let (pose, size, opacity) =
+                apply_origin_motion(base_pose, GLOBAL_SETTINGS_SIZE_M, 1.0, p_gs, spec_gs);
+            surfaces.push(RenderUiSurface {
+                kind: UiSurfaceKind::GlobalSettings,
+                pose,
+                size_meters: size,
+                opacity,
+                texture_size: UVec2::new(GLOBAL_SETTINGS_TEX_W, GLOBAL_SETTINGS_TEX_H),
+                updated_rgba,
+            });
+        }
+
+        // 9. Toast Notification
         while let Some((_, ts)) = self.notifications.front() {
             if now.saturating_duration_since(*ts) >= NOTIFICATION_LIFETIME {
                 self.notifications.pop_front();
@@ -1353,17 +2405,34 @@ impl OverlayManager {
                 break;
             }
         }
-        if let Some((notif, _)) = self.notifications.back() {
-            let updated_rgba = if self.last_notif_id != Some(notif.id) {
-                self.last_notif_id = Some(notif.id);
-                Some(render_notification(notif))
+        let notif_active = self.notifications.back().cloned();
+        if notif_active.is_some() {
+            self.last_ui_poses
+                .insert(UiSurfaceKind::Notification, self.notification_pose(head_pose));
+        }
+        let (p_notif, vis_notif, spec_notif) =
+            self.tick_ui_motion(UiSurfaceKind::Notification, now, notif_active.is_some());
+        if vis_notif
+            && p_notif > 0.005
+            && let Some(&base_pose) = self.last_ui_poses.get(&UiSurfaceKind::Notification)
+        {
+            let updated_rgba = if let Some((notif, _)) = notif_active {
+                if self.last_notif_id != Some(notif.id) {
+                    self.last_notif_id = Some(notif.id);
+                    Some(render_notification(&notif))
+                } else {
+                    None
+                }
             } else {
                 None
             };
+            let (pose, size, opacity) =
+                apply_origin_motion(base_pose, notif_size, 1.0, p_notif, spec_notif);
             surfaces.push(RenderUiSurface {
                 kind: UiSurfaceKind::Notification,
-                pose: self.notification_pose(head_pose),
-                size_meters: NOTIF_SIZE_M,
+                pose,
+                size_meters: size,
+                opacity,
                 texture_size: UVec2::new(NOTIF_TEX_W, NOTIF_TEX_H),
                 updated_rgba,
             });
@@ -1406,7 +2475,7 @@ mod tests {
     use alvr_overlay_protocol::{AtlasTileLayout, CaptureSourceId};
 
     #[test]
-    fn toggle_and_pointer_click_emit_expected_packets_and_mask_steamvr() {
+    fn toggle_right_click_mod_and_grip_trigger_scale_work() {
         let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
         let head = Pose {
             orientation: Quat::IDENTITY,
@@ -1444,51 +2513,143 @@ mod tests {
             head,
         );
 
-        mgr.toggle_visibility(head);
+        // 1. Double-tap Left X toggles visibility cleanly
+        let t0 = Instant::now();
+        let tap_on = [
+            HandOverlayInput {
+                quick_toggle_tap: true,
+                ..Default::default()
+            },
+            HandOverlayInput::default(),
+        ];
+        mgr.update_interaction(t0, head, tap_on, vec![], |_| None);
+        mgr.update_interaction(
+            t0 + Duration::from_millis(80),
+            head,
+            [HandOverlayInput::default(); 2],
+            vec![],
+            |_| None,
+        );
+        let (_, toggle_pkts) = mgr.update_interaction(
+            t0 + Duration::from_millis(180),
+            head,
+            tap_on,
+            vec![],
+            |_| None,
+        );
         assert!(mgr.is_visible());
+        assert!(toggle_pkts
+            .iter()
+            .any(|p| matches!(p, OverlayClientPacket::SetStreamingActive(true))));
 
+        // 2. Touch A + Pull Trigger sends Right Click and masks SteamVR
         let right_aim = Pose {
             orientation: Quat::IDENTITY,
             position: Vec3::new(0.0, 1.55, 0.0),
         };
-        let hands = [
-            HandOverlayInput::default(),
-            HandOverlayInput {
-                aim_pose: Some(right_aim),
-                primary_click: true,
-                ..Default::default()
-            },
-        ];
-
         let (filtered, pkts) = mgr.update_interaction(
-            Instant::now(),
+            t0 + Duration::from_millis(240),
             head,
-            hands,
+            [
+                HandOverlayInput::default(),
+                HandOverlayInput {
+                    aim_pose: Some(right_aim),
+                    primary_click: true,
+                    right_click_touch_mod: true,
+                    ..Default::default()
+                },
+            ],
             vec![ButtonEntry {
                 path_id: 99,
                 value: alvr_packets::ButtonValue::Binary(true),
             }],
             |id| (id == 99).then_some(HandSide::Right),
         );
-
         assert!(filtered.is_empty());
-        assert!(pkts
-            .iter()
-            .any(|p| matches!(p, OverlayClientPacket::SetStreamingActive(true))));
         assert!(pkts.iter().any(|p| matches!(
             p,
             OverlayClientPacket::Pointer(OverlayPointerEvent::Button {
-                button: MouseButton::Left,
+                button: MouseButton::Right,
                 pressed: true,
                 ..
             })
         )));
-        assert!(pkts.iter().any(|p| matches!(
+
+        // Releasing Trigger even after releasing A touch still releases Right button cleanly!
+        let (_, rel_pkts) = mgr.update_interaction(
+            t0 + Duration::from_millis(280),
+            head,
+            [
+                HandOverlayInput::default(),
+                HandOverlayInput {
+                    aim_pose: Some(right_aim),
+                    primary_click: false,
+                    right_click_touch_mod: false,
+                    ..Default::default()
+                },
+            ],
+            vec![],
+            |_| None,
+        );
+        assert!(rel_pkts.iter().any(|p| matches!(
             p,
-            OverlayClientPacket::SetHandOverlayCapture {
-                left: false,
-                right: true
-            }
+            OverlayClientPacket::Pointer(OverlayPointerEvent::Button {
+                button: MouseButton::Right,
+                pressed: false,
+                ..
+            })
         )));
+
+        // 3. Grip + Trigger forward enlarges panel width
+        let initial_w = mgr.panels[0].width_meters;
+        mgr.update_interaction(
+            t0 + Duration::from_millis(320),
+            head,
+            [
+                HandOverlayInput::default(),
+                HandOverlayInput {
+                    aim_pose: Some(right_aim),
+                    grab_held: true,
+                    ..Default::default()
+                },
+            ],
+            vec![],
+            |_| None,
+        );
+        mgr.update_interaction(
+            t0 + Duration::from_millis(350),
+            head,
+            [
+                HandOverlayInput::default(),
+                HandOverlayInput {
+                    aim_pose: Some(right_aim),
+                    grab_held: true,
+                    primary_click: true,
+                    ..Default::default()
+                },
+            ],
+            vec![],
+            |_| None,
+        );
+        let forward_aim = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(0.0, 1.55, -0.15),
+        };
+        mgr.update_interaction(
+            t0 + Duration::from_millis(380),
+            head,
+            [
+                HandOverlayInput::default(),
+                HandOverlayInput {
+                    aim_pose: Some(forward_aim),
+                    grab_held: true,
+                    primary_click: true,
+                    ..Default::default()
+                },
+            ],
+            vec![],
+            |_| None,
+        );
+        assert!(mgr.panels[0].width_meters > initial_w + 0.3);
     }
 }

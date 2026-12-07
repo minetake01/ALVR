@@ -56,6 +56,7 @@ pub struct StatisticsManager {
     last_vsync_time: Instant,
     frame_interval: Duration,
     last_throughput_directives: BitrateDirectives,
+    pending_overlay_metrics: Option<alvr_overlay_protocol::StreamMetricsSnapshot>,
 }
 
 impl StatisticsManager {
@@ -86,6 +87,7 @@ impl StatisticsManager {
             last_vsync_time: Instant::now(),
             frame_interval: nominal_server_frame_interval,
             last_throughput_directives: BitrateDirectives::default(),
+            pending_overlay_metrics: None,
         }
     }
 
@@ -222,15 +224,36 @@ impl StatisticsManager {
                 self.last_full_report_instant += FULL_REPORT_INTERVAL;
 
                 let interval_secs = FULL_REPORT_INTERVAL.as_secs_f32();
+                let video_packets_per_sec =
+                    (self.video_packets_partial_sum as f32 / interval_secs) as usize;
+                let video_mbits_per_sec =
+                    self.video_bytes_partial_sum as f32 * 8. / 1e6 / interval_secs;
+                let packet_bits_sample = frame.video_packet_bytes as f32 * 8.0;
+                let throughput_mbps = packet_bits_sample
+                    / Duration::max(network_latency, EPS_INTERVAL).as_secs_f32()
+                    / 1e6;
+
+                self.pending_overlay_metrics =
+                    Some(alvr_overlay_protocol::StreamMetricsSnapshot {
+                        client_fps,
+                        server_fps,
+                        total_latency_ms: client_stats.total_pipeline_latency.as_secs_f32() * 1000.,
+                        game_latency_ms: game_time_latency.as_secs_f32() * 1000.,
+                        server_compositor_ms: server_compositor_latency.as_secs_f32() * 1000.,
+                        encode_latency_ms: encoder_latency.as_secs_f32() * 1000.,
+                        network_latency_ms: network_latency.as_secs_f32() * 1000.,
+                        decode_latency_ms: client_stats.video_decode.as_secs_f32() * 1000.,
+                        client_compositor_ms: client_stats.rendering.as_secs_f32() * 1000.,
+                        video_bitrate_mbps: video_mbits_per_sec,
+                        throughput_mbps,
+                        video_packets_per_sec: video_packets_per_sec as u32,
+                    });
 
                 alvr_events::send_event(EventType::StatisticsSummary(StatisticsSummary {
                     video_packets_total: self.video_packets_total,
-                    video_packets_per_sec: (self.video_packets_partial_sum as f32 / interval_secs)
-                        as _,
+                    video_packets_per_sec,
                     video_mbytes_total: (self.video_bytes_total as f32 / 1e6) as usize,
-                    video_mbits_per_sec: self.video_bytes_partial_sum as f32 * 8.
-                        / 1e6
-                        / interval_secs,
+                    video_mbits_per_sec,
                     total_latency_ms: client_stats.total_pipeline_latency.as_secs_f32() * 1000.,
                     network_latency_ms: network_latency.as_secs_f32() * 1000.,
                     encode_latency_ms: encoder_latency.as_secs_f32() * 1000.,
@@ -285,6 +308,10 @@ impl StatisticsManager {
         } else {
             (Duration::ZERO, Duration::ZERO)
         }
+    }
+
+    pub fn take_overlay_metrics(&mut self) -> Option<alvr_overlay_protocol::StreamMetricsSnapshot> {
+        self.pending_overlay_metrics.take()
     }
 
     pub fn motion_to_photon_latency_average(&self) -> Duration {

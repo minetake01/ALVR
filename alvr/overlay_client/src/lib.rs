@@ -1,5 +1,6 @@
 pub mod geometry;
 pub mod input_mask;
+pub mod motion;
 pub mod state;
 pub mod storage;
 pub mod ui_canvas;

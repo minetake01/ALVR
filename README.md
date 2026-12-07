@@ -32,11 +32,13 @@ This fork combines both approaches inside ALVR:
 - **Single-Atlas / Single-Decoder Pipeline**: Packs up to **4 simultaneous panels** into one D3D11 texture atlas encoded by **1 NVENC session** (`HEVC` / `H.264`) and decoded by **1 dedicated overlay decoder** (2 hardware decoders total including the main VR stream, preserving VPU headroom on Quest 2).
 - **Hardware Compositor Layers**: Flat (`Quad`) and curved (`CylinderKHR`) panels, sRGB color pipeline (`GL_SRGB8_ALPHA8`), mipmap generation, per-panel opacity (`XR_KHR_composition_layer_color_scale_bias`), and `XR_FB_composition_layer_settings` quality flags.
 
-### Interaction & UI
-- **Left-Wrist Watch HUD**: Glance at your left wrist (`0.15–0.65 m`) to view time, HMD/PC battery, Windows master volume & mute controls, Show/Hide All, `+ Panel`, `Keyboard`, `Recenter`, and active panel chips.
-- **Per-Panel Floating Toolbar**: Cycle anchor (`World` / `Head` / `LeftWrist` / `RightWrist`), toggle Flat/Curved, resize (`-` / `+`), cycle opacity (`100%` / `85%` / `65%`), toggle interaction lock, switch capture source, toggle keyboard, or close panel.
-- **Horizon Auto-Leveling Grab & 3D Laser**: Glowing 3D laser beam + reticle, roll-free horizon-leveled panel placement, thumbstick depth/curvature adjustment while grabbing.
-- **Virtual Keyboard & Japanese IME**: On-screen VR keyboard with `Alt+Grave` IME toggle, live Windows IMM32 composition & candidate bar, and system CJK font fallback.
+### Interaction & UI ("Optical Slate" Spatial UI)
+- **Ultra-Compact Single-Pill Wrist Watch**: Glance at your left wrist (`11.2 × 4.1 cm`) for time, inline HMD battery gauge, session minutes, and 3 quiet actions (`Show/Hide`, `Keyboard`, `••• Quick Menu`). Tapping `•••` opens an origin-aware quick menu with `+ Add`, `Center`, `Stats`, `Prefs`, `Save`, `Clear`, Volume slider, and active panel switcher.
+- **ALVR Live Telemetry & Statistics Panel (`Stats`)**: Displays real-time ALVR pipeline metrics (Client/Server FPS, Total Latency, Bitrate, Packet Rate, stacked `Game / Encode / Net / Decode / Client` latency breakdown bar, and rolling 20-second Latency & FPS sparklines). Can be pinned to stay visible in-game.
+- **In-VR Overlay Settings (`Prefs`)**: Configure Right-Click mode (`Touch A/X + Trigger`, `Click A/X + Trigger`, `Direct B/Y`), animation mode (`Smooth` / `Instant`), wrist glance sensitivity, default panel shape/width, scroll speed, and overlay max FPS (`30 / 45 / 60`).
+- **Control Rail & 2-Column Panel Inspector**: Each focused panel shows a slim `[Source Pill ▾] [⚙] [✕]` rail below its bottom edge. Clicking `⚙` opens an origin-aware 2-column inspector (`World / HMD / Left / Right` anchor, `Pin Always`, `Lock Position`, `Curved Glass`, `View Only`, and live draggable sliders for `Size`, `Opacity`, `Brightness`, `Curvature`).
+- **Interruptible Spatial Animations**: GPU-composited `< 220 ms` ease-out transitions (`cubic-bezier(0.23, 1, 0.32, 1)`), origin-anchored popovers (`scale 0.94 → 1.0`), asymmetric fast exits, and zero animation on high-frequency typing/pointing.
+- **Full-Layout Virtual Keyboard & Japanese IME**: 6-row desktop keyboard (`Esc`, `F1–F12`, QWERTY, nav cluster, `Copy`/`Paste`, move lock) with `あ/A` (`Alt+Grave`) IME toggle, live Windows IMM32 composition & clickable candidate bar, and system CJK font fallback.
 - **Windows Toast Notifications**: Forwards Windows notifications (`UserNotificationListener`) as non-intrusive head-up toasts.
 - **Hand Tracking**: Ergonomic index-finger pointing ray and thumb-index pinch click with hysteresis.
 - **Persistent Layout**: Saves panel positions, sizes, curvature, anchors, and opacity to `overlay_layout.json`.
@@ -47,12 +49,14 @@ This fork combines both approaches inside ALVR:
 
 | Action | Controller / Hand Input |
 | :--- | :--- |
-| **Toggle Overlay Show / Hide** | **Left Grip (Squeeze) + Left Thumbstick Click** (or Wrist Watch `Show All` / `Hide All`) |
-| **Open Left-Wrist Watch HUD** | Look toward your left wrist within `0.15–0.65 m` |
-| **Left Click / Drag** | **Trigger** (or Hand Tracking thumb-index pinch) |
-| **Right Click** | **Left Y** or **Right B** |
+| **Toggle Overlay Show / Hide** | **Double-Tap Left X** or **Left Grip + Left Thumbstick Click** (or Wrist Watch toggle) |
+| **Open Ultra-Compact Wrist Watch** | Look toward your left wrist (`0.12–0.65 m`, adjustable in `Prefs`) |
+| **Left Click / Drag / Slide** | **Trigger** (or Hand Tracking thumb-index pinch) |
+| **Right Click** | **Touch A (Right) / X (Left) + Trigger** (configurable to Click+Trigger or direct **B / Y** in `Prefs`) |
 | **Scroll** | **Thumbstick** while aiming at a desktop/window panel |
-| **Move Panel / Keyboard / Picker** | Hold **Grip (Squeeze)** while aiming |
+| **Move Panel / Keyboard / Stats / Prefs** | Hold **Grip (Squeeze)** while aiming |
+| **Scale / Resize (Single-Handed)** | Hold **Grip + Trigger** on a panel and move hand **forward (enlarge) / back (shrink)** |
+| **Scale / Resize (Two-Handed)** | Hold **Both Grips** while grabbing a panel and spread / pinch hands |
 | **Adjust Distance (while grabbing)** | **Thumbstick Up / Down** |
 | **Adjust Curvature (while grabbing)** | **Thumbstick Left / Right** (flat ↔ curved cylinder) |
 

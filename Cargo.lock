@@ -392,6 +392,7 @@ dependencies = [
  "alvr_overlay_protocol",
  "alvr_packets",
  "alvr_session",
+ "serde",
  "serde_json",
 ]
 

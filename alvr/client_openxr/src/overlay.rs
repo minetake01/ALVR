@@ -15,11 +15,13 @@ use alvr_graphics::{
     GraphicsContext, OverlayAtlasRenderer, OverlayUiRenderer, OverlayUiSurface,
 };
 use alvr_overlay_client::{
-    OverlayManager, RenderUiSurface, UiSurfaceKind, cylinder_central_angle, cylinder_layer_pose,
-    laser_beam_quad_pose,
+    OverlayManager, RenderOverlayPanel, RenderUiSurface, UiSurfaceKind, cylinder_central_angle,
+    cylinder_layer_pose, laser_beam_quad_pose,
     ui_widgets::{
-        KEYBOARD_TEX_H, KEYBOARD_TEX_W, NOTIF_TEX_H, NOTIF_TEX_W, PICKER_TEX_H, PICKER_TEX_W,
-        TOOLBAR_TEX_H, TOOLBAR_TEX_W, WRIST_TEX_H, WRIST_TEX_W,
+        GLOBAL_SETTINGS_TEX_H, GLOBAL_SETTINGS_TEX_W, KEYBOARD_TEX_H, KEYBOARD_TEX_W,
+        METRICS_TEX_H, METRICS_TEX_W, NOTIF_TEX_H, NOTIF_TEX_W, PICKER_TEX_H, PICKER_TEX_W,
+        SETTINGS_TEX_H, SETTINGS_TEX_W, TOOLBAR_TEX_H, TOOLBAR_TEX_W, WRIST_MENU_TEX_H,
+        WRIST_MENU_TEX_W, WRIST_TEX_H, WRIST_TEX_W,
     },
 };
 use alvr_overlay_protocol::{OverlayDecoderConfig, OverlayServerPacket, OverlayShape};
@@ -106,9 +108,10 @@ pub struct OpenXrOverlayPipeline {
     ui_slots: HashMap<UiSurfaceKind, UiSwapchainSlot>,
     supports_cylinder: bool,
     supports_color_scale: bool,
-    layer_settings: Option<xr::sys::CompositionLayerSettingsFB>,
-    opacity_scale_85: xr::sys::CompositionLayerColorScaleBiasKHR,
-    opacity_scale_65: xr::sys::CompositionLayerColorScaleBiasKHR,
+    layer_settings: Option<Box<xr::sys::CompositionLayerSettingsFB>>,
+    cached_panels: Vec<RenderOverlayPanel>,
+    panel_color_scales: Vec<xr::sys::CompositionLayerColorScaleBiasKHR>,
+    ui_color_scales: Vec<xr::sys::CompositionLayerColorScaleBiasKHR>,
     last_battery_poll: Instant,
 }
 
@@ -137,31 +140,14 @@ impl OpenXrOverlayPipeline {
             _ => (UVec2::new(2560, 1440), 60),
         };
 
-        let layer_settings = supports_layer_settings.then_some(xr::sys::CompositionLayerSettingsFB {
-            ty: xr::StructureType::COMPOSITION_LAYER_SETTINGS_FB,
-            next: ptr::null(),
-            layer_flags: xr::CompositionLayerSettingsFlagsFB::QUALITY_SUPER_SAMPLING
-                | xr::CompositionLayerSettingsFlagsFB::QUALITY_SHARPENING,
+        let layer_settings = supports_layer_settings.then(|| {
+            Box::new(xr::sys::CompositionLayerSettingsFB {
+                ty: xr::StructureType::COMPOSITION_LAYER_SETTINGS_FB,
+                next: ptr::null(),
+                layer_flags: xr::CompositionLayerSettingsFlagsFB::QUALITY_SUPER_SAMPLING
+                    | xr::CompositionLayerSettingsFlagsFB::QUALITY_SHARPENING,
+            })
         });
-
-        let make_opacity_bias = |alpha: f32| xr::sys::CompositionLayerColorScaleBiasKHR {
-            ty: xr::StructureType::COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR,
-            next: ptr::null(),
-            color_scale: xr::Color4f {
-                r: 1.0,
-                g: 1.0,
-                b: 1.0,
-                a: alpha,
-            },
-            color_bias: xr::Color4f {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.0,
-            },
-        };
-        let opacity_scale_85 = make_opacity_bias(0.85);
-        let opacity_scale_65 = make_opacity_bias(0.65);
 
         let ui_renderer = OverlayUiRenderer::new(Rc::clone(&gfx_ctx), ui_swapchain_format);
 
@@ -194,12 +180,32 @@ impl OpenXrOverlayPipeline {
             ),
         );
         ui_slots.insert(
+            UiSurfaceKind::PanelSettings,
+            UiSwapchainSlot::new(
+                &xr_session,
+                &gfx_ctx,
+                &ui_renderer,
+                UVec2::new(SETTINGS_TEX_W, SETTINGS_TEX_H),
+                ui_swapchain_format,
+            ),
+        );
+        ui_slots.insert(
             UiSurfaceKind::WristWatch,
             UiSwapchainSlot::new(
                 &xr_session,
                 &gfx_ctx,
                 &ui_renderer,
                 UVec2::new(WRIST_TEX_W, WRIST_TEX_H),
+                ui_swapchain_format,
+            ),
+        );
+        ui_slots.insert(
+            UiSurfaceKind::WristMenu,
+            UiSwapchainSlot::new(
+                &xr_session,
+                &gfx_ctx,
+                &ui_renderer,
+                UVec2::new(WRIST_MENU_TEX_W, WRIST_MENU_TEX_H),
                 ui_swapchain_format,
             ),
         );
@@ -220,6 +226,26 @@ impl OpenXrOverlayPipeline {
                 &gfx_ctx,
                 &ui_renderer,
                 UVec2::new(KEYBOARD_TEX_W, KEYBOARD_TEX_H),
+                ui_swapchain_format,
+            ),
+        );
+        ui_slots.insert(
+            UiSurfaceKind::Metrics,
+            UiSwapchainSlot::new(
+                &xr_session,
+                &gfx_ctx,
+                &ui_renderer,
+                UVec2::new(METRICS_TEX_W, METRICS_TEX_H),
+                ui_swapchain_format,
+            ),
+        );
+        ui_slots.insert(
+            UiSurfaceKind::GlobalSettings,
+            UiSwapchainSlot::new(
+                &xr_session,
+                &gfx_ctx,
+                &ui_renderer,
+                UVec2::new(GLOBAL_SETTINGS_TEX_W, GLOBAL_SETTINGS_TEX_H),
                 ui_swapchain_format,
             ),
         );
@@ -261,8 +287,9 @@ impl OpenXrOverlayPipeline {
             supports_cylinder,
             supports_color_scale,
             layer_settings,
-            opacity_scale_85,
-            opacity_scale_65,
+            cached_panels: Vec::with_capacity(4),
+            panel_color_scales: Vec::with_capacity(4),
+            ui_color_scales: Vec::with_capacity(10),
             last_battery_poll: Instant::now() - Duration::from_secs(10),
         }
     }
@@ -395,12 +422,58 @@ impl OpenXrOverlayPipeline {
             self.has_decoded_frame = true;
         }
 
-        let ui_surfaces = self
-            .manager
-            .lock()
-            .render_ui_surfaces(head_pose, left_wrist, right_wrist);
+        let (panels_snapshot, ui_surfaces) = {
+            let mut mgr = self.manager.lock();
+            let panels = mgr.render_panels(head_pose, left_wrist, right_wrist);
+            let surfaces = mgr.render_ui_surfaces(head_pose, left_wrist, right_wrist);
+            (panels, surfaces)
+        };
 
+        let settings_ptr: *const std::ffi::c_void = self
+            .layer_settings
+            .as_deref()
+            .map_or(ptr::null(), |s| ptr::from_ref(s).cast());
+        self.cached_panels = panels_snapshot;
+        self.panel_color_scales.clear();
+        for panel in &self.cached_panels {
+            self.panel_color_scales
+                .push(xr::sys::CompositionLayerColorScaleBiasKHR {
+                    ty: xr::StructureType::COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR,
+                    next: settings_ptr,
+                    color_scale: xr::Color4f {
+                        r: panel.brightness,
+                        g: panel.brightness,
+                        b: panel.brightness,
+                        a: panel.opacity,
+                    },
+                    color_bias: xr::Color4f {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.0,
+                    },
+                });
+        }
+
+        self.ui_color_scales.clear();
         for surf in &ui_surfaces {
+            self.ui_color_scales
+                .push(xr::sys::CompositionLayerColorScaleBiasKHR {
+                    ty: xr::StructureType::COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR,
+                    next: settings_ptr,
+                    color_scale: xr::Color4f {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: surf.opacity,
+                    },
+                    color_bias: xr::Color4f {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.0,
+                    },
+                });
             if let Some(rgba) = &surf.updated_rgba
                 && let Some(slot) = self.ui_slots.get_mut(&surf.kind)
             {
@@ -411,22 +484,17 @@ impl OpenXrOverlayPipeline {
         ui_surfaces
     }
 
-    /// Builds OpenXR desktop `Quad`/`CylinderKHR` layers + client UI Quads + 3D laser beams.
+    /// Builds OpenXR desktop `Quad`/`CylinderKHR` layers + animated client UI Quads + 3D laser beams.
     pub fn build_layers<'a>(
         &'a self,
         stage_space: &'a xr::Space,
         head_pose: Pose,
-        left_wrist: Option<Pose>,
-        right_wrist: Option<Pose>,
+        _left_wrist: Option<Pose>,
+        _right_wrist: Option<Pose>,
         ui_surfaces: &[RenderUiSurface],
     ) -> Vec<OverlayLayerItem<'a>> {
-        let (panels, lasers) = {
-            let mgr = self.manager.lock();
-            (
-                mgr.render_panels(head_pose, left_wrist, right_wrist),
-                mgr.active_lasers(),
-            )
-        };
+        let lasers = self.manager.lock().active_lasers();
+        let panels = &self.cached_panels;
 
         let mut layers = Vec::with_capacity(panels.len() + ui_surfaces.len() + 4);
 
@@ -436,7 +504,7 @@ impl OpenXrOverlayPipeline {
         {
             let atlas_h = self.atlas_resolution.y as i32;
 
-            for panel in &panels {
+            for (panel_idx, panel) in panels.iter().enumerate() {
                 let gl_offset_y =
                     (atlas_h - (panel.atlas_rect.y as i32 + panel.atlas_rect.height as i32)).max(0);
                 let rect = xr::Rect2Di {
@@ -455,21 +523,20 @@ impl OpenXrOverlayPipeline {
                     .image_array_index(0)
                     .image_rect(rect);
 
-                let use_opacity = self.supports_color_scale && panel.opacity < 0.99;
-                let flags = if use_opacity {
+                let use_color_scale = self.supports_color_scale
+                    && (panel.opacity < 0.99 || panel.brightness < 0.99);
+                let flags = if self.supports_color_scale && panel.opacity < 0.99 {
                     xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
                         | xr::CompositionLayerFlags::UNPREMULTIPLIED_ALPHA
                 } else {
                     xr::CompositionLayerFlags::EMPTY
                 };
 
-                let next_ptr: *const std::ffi::c_void = if use_opacity {
-                    if panel.opacity < 0.75 {
-                        ptr::from_ref(&self.opacity_scale_65).cast()
-                    } else {
-                        ptr::from_ref(&self.opacity_scale_85).cast()
-                    }
-                } else if let Some(settings) = self.layer_settings.as_ref() {
+                let next_ptr: *const std::ffi::c_void = if use_color_scale
+                    && let Some(scale) = self.panel_color_scales.get(panel_idx)
+                {
+                    ptr::from_ref(scale).cast()
+                } else if let Some(settings) = self.layer_settings.as_deref() {
                     ptr::from_ref(settings).cast()
                 } else {
                     ptr::null()
@@ -535,12 +602,12 @@ impl OpenXrOverlayPipeline {
             }
         }
 
-        // 2. Client-rendered overlay UI Quads (Toolbar, Wrist Watch, Source Picker, Keyboard, Toast)
-        for surf in ui_surfaces {
+        // 2. Client-rendered overlay UI Quads (GPU-composited origin-aware fade + scale)
+        for (ui_idx, surf) in ui_surfaces.iter().enumerate() {
             let Some(slot) = self.ui_slots.get(&surf.kind) else {
                 continue;
             };
-            if !slot.has_uploaded {
+            if !slot.has_uploaded || surf.opacity <= 0.005 {
                 continue;
             }
             let rect = xr::Rect2Di {
@@ -569,10 +636,21 @@ impl OpenXrOverlayPipeline {
                     height: surf.size_meters.y,
                 });
 
-            let quad = if let Some(settings) = self.layer_settings.as_ref() {
+            let next_ptr: *const std::ffi::c_void = if self.supports_color_scale
+                && surf.opacity < 0.995
+                && let Some(scale) = self.ui_color_scales.get(ui_idx)
+            {
+                ptr::from_ref(scale).cast()
+            } else if let Some(settings) = self.layer_settings.as_deref() {
+                ptr::from_ref(settings).cast()
+            } else {
+                ptr::null()
+            };
+
+            let quad = if !next_ptr.is_null() {
                 unsafe {
                     xr::CompositionLayerQuad::from_raw(xr::sys::CompositionLayerQuad {
-                        next: ptr::from_ref(settings).cast(),
+                        next: next_ptr,
                         ..quad.into_raw()
                     })
                 }
@@ -603,7 +681,7 @@ impl OpenXrOverlayPipeline {
             if let Some((beam_pose, beam_len)) =
                 laser_beam_quad_pose(laser.origin, laser.target, head_pose.position)
             {
-                let beam_width = if laser.pressing { 0.0042 } else { 0.0028 };
+                let beam_width = 0.0018 + laser.press_t * 0.0009;
                 let beam_quad = xr::CompositionLayerQuad::new()
                     .layer_flags(
                         xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
@@ -632,7 +710,8 @@ impl OpenXrOverlayPipeline {
                 orientation: Quat::from_rotation_y(yaw),
                 position: cursor_pos,
             };
-            let reticle_size = if laser.pressing { 0.017 } else { 0.023 };
+            // Tactile 110ms ease-out contraction on press (12.5 mm -> 9.0 mm)
+            let reticle_size = 0.0125 - laser.press_t * 0.0035;
 
             let quad = xr::CompositionLayerQuad::new()
                 .layer_flags(
@@ -687,10 +766,11 @@ fn generate_beam_rgba(size: u32) -> Vec<u8> {
             let dx = ((x as f32 - center) / center.max(1.0)).abs();
             let alpha = (1.0 - dx * dx).clamp(0.0, 1.0);
             let off = ((y * size + x) * 4) as usize;
-            buf[off] = 120;
-            buf[off + 1] = 205;
-            buf[off + 2] = 255;
-            buf[off + 3] = (alpha * 220.0) as u8;
+            // Optical Slate frost-white beam with subtle indigo tint
+            buf[off] = 224;
+            buf[off + 1] = 234;
+            buf[off + 2] = 252;
+            buf[off + 3] = (alpha * 205.0) as u8;
         }
     }
     buf
@@ -700,8 +780,7 @@ fn generate_reticle_rgba(size: u32) -> Vec<u8> {
     let mut buf = vec![0u8; (size * size * 4) as usize];
     let center = (size as f32 - 1.0) * 0.5;
     let outer_r = size as f32 * 0.42;
-    let ring_r = size as f32 * 0.30;
-    let inner_r = size as f32 * 0.14;
+    let core_r = size as f32 * 0.28;
 
     for y in 0..size {
         for x in 0..size {
@@ -710,22 +789,17 @@ fn generate_reticle_rgba(size: u32) -> Vec<u8> {
             let dist = (dx * dx + dy * dy).sqrt();
             let off = ((y * size + x) * 4) as usize;
 
-            if dist <= inner_r {
-                buf[off] = 220;
-                buf[off + 1] = 250;
+            if dist <= core_r {
+                buf[off] = 244;
+                buf[off + 1] = 248;
                 buf[off + 2] = 255;
-                buf[off + 3] = 245;
-            } else if dist <= ring_r {
-                buf[off] = 15;
-                buf[off + 1] = 20;
-                buf[off + 2] = 28;
-                buf[off + 3] = 220;
+                buf[off + 3] = 252;
             } else if dist <= outer_r {
-                let edge_alpha = ((outer_r - dist) / 2.0).clamp(0.0, 1.0);
-                buf[off] = 95;
-                buf[off + 1] = 185;
-                buf[off + 2] = 255;
-                buf[off + 3] = (edge_alpha * 235.0) as u8;
+                let edge_alpha = ((outer_r - dist) / (outer_r - core_r).max(1.0)).clamp(0.0, 1.0);
+                buf[off] = 17;
+                buf[off + 1] = 19;
+                buf[off + 2] = 24;
+                buf[off + 3] = (edge_alpha * 225.0) as u8;
             }
         }
     }
