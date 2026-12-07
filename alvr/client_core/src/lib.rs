@@ -39,6 +39,7 @@ use std::{
 use storage::Config;
 
 pub use logging_backend::init_logging;
+pub use storage::config_dir;
 
 pub enum ClientCoreEvent {
     UpdateHudMessage(String),

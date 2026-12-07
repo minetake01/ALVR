@@ -2,6 +2,15 @@ use super::{GL_TEXTURE_EXTERNAL_OES, GraphicsContext, ck};
 use alvr_common::glam::{IVec2, UVec2};
 use glow::{self as gl, HasContext};
 use std::{ffi::c_void, num::NonZeroU32, rc::Rc};
+use wgpu::{
+    BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor,
+    BindGroupLayoutEntry, BindingResource, BindingType, Color, ColorTargetState, ColorWrites,
+    CommandEncoderDescriptor, Extent3d, FilterMode, FragmentState, LoadOp, Operations, Origin3d,
+    PipelineLayoutDescriptor, PrimitiveState, PrimitiveTopology, RenderPassColorAttachment,
+    RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor, SamplerBindingType,
+    SamplerDescriptor, ShaderStages, StoreOp, TexelCopyBufferLayout, TexelCopyTextureInfo, Texture,
+    TextureAspect, TextureSampleType, TextureView, TextureViewDimension, VertexState, include_wgsl,
+};
 
 fn compile_program(
     gl: &gl::Context,
@@ -63,7 +72,7 @@ impl OverlayAtlasRenderer {
         context: Rc<GraphicsContext>,
         swapchain_texture_ids: Vec<u32>,
         resolution: UVec2,
-        fix_limited_range: bool,
+        is_srgb_target: bool,
         enable_cas_sharpening: bool,
         generate_mipmaps: bool,
     ) -> Self {
@@ -74,8 +83,8 @@ impl OverlayAtlasRenderer {
             .lines()
             .collect();
         let mut defines = String::from("#line 0 1\n");
-        if fix_limited_range {
-            defines.push_str("#define FIX_LIMITED_RANGE\n");
+        if is_srgb_target {
+            defines.push_str("#define ENABLE_SRGB_OUTPUT\n");
         }
         if enable_cas_sharpening {
             defines.push_str("#define ENABLE_CAS_SHARPENING\n");
@@ -191,31 +200,198 @@ impl Drop for OverlayAtlasRenderer {
     }
 }
 
-/// Uploads a CPU-rasterized RGBA8 image (e.g. cursor reticle, wrist HUD, notification) into an
-/// OpenXR GLES swapchain texture.
-pub fn upload_rgba8_to_gl_texture(
-    context: &GraphicsContext,
-    gl_texture_id: u32,
-    size: UVec2,
-    rgba_bytes: &[u8],
-) {
-    let gl = &context.gl_context;
-    context.make_current();
+/// Shared `wgpu` pipeline that uploads CPU-rasterized RGBA8 UI textures into a staging texture and
+/// renders them via `COLOR_ATTACHMENT` into OpenXR swapchain images.
+///
+/// Rendering through an FBO render pass (rather than calling `glTexSubImage2D` directly on an
+/// OpenXR swapchain texture) keeps `wgpu`'s GLES state cache intact and guarantees proper UBWC /
+/// tile compression handling on Qualcomm Adreno (Quest) and other mobile XR GPUs.
+pub struct OverlayUiRenderer {
+    context: Rc<GraphicsContext>,
+    pipeline: RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    format: wgpu::TextureFormat,
+}
 
-    unsafe {
-        let tex = gl::NativeTexture(NonZeroU32::new(gl_texture_id).unwrap());
-        ck!(gl.bind_texture(gl::TEXTURE_2D, Some(tex)));
-        ck!(gl.tex_sub_image_2d(
-            gl::TEXTURE_2D,
-            0,
-            0,
-            0,
-            size.x as i32,
-            size.y as i32,
-            gl::RGBA,
-            gl::UNSIGNED_BYTE,
-            gl::PixelUnpackData::Slice(Some(rgba_bytes)),
-        ));
-        ck!(gl.bind_texture(gl::TEXTURE_2D, None));
+pub struct OverlayUiSurface {
+    staging_texture: Texture,
+    bind_group: BindGroup,
+    render_targets: Vec<TextureView>,
+    size: UVec2,
+}
+
+impl OverlayUiRenderer {
+    pub fn new(context: Rc<GraphicsContext>, swapchain_gl_format: u32) -> Self {
+        let device = &context.device;
+        let format = super::gl_format_to_wgpu(swapchain_gl_format);
+
+        let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("overlay_ui_bgl"),
+            entries: &[
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let shader = device.create_shader_module(include_wgsl!("../resources/overlay_ui.wgsl"));
+        let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("overlay_ui_pipeline"),
+            layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
+                label: Some("overlay_ui_layout"),
+                bind_group_layouts: &[Some(&bind_group_layout)],
+                immediate_size: 0,
+            })),
+            vertex: VertexState {
+                module: &shader,
+                entry_point: Some("vertex_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: PrimitiveState {
+                topology: PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(FragmentState {
+                module: &shader,
+                entry_point: Some("fragment_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("overlay_ui_sampler"),
+            mag_filter: FilterMode::Nearest,
+            min_filter: FilterMode::Nearest,
+            ..Default::default()
+        });
+
+        Self {
+            context,
+            pipeline,
+            bind_group_layout,
+            sampler,
+            format,
+        }
+    }
+
+    pub fn create_surface(&self, swapchain_textures: &[u32], size: UVec2) -> OverlayUiSurface {
+        let device = &self.context.device;
+        let staging_texture = super::create_texture(device, size, self.format);
+        let staging_view = staging_texture.create_view(&Default::default());
+
+        let bind_group = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("overlay_ui_bg"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(&staging_view),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+
+        let render_targets =
+            super::create_gl_swapchain(device, swapchain_textures, size, self.format);
+
+        OverlayUiSurface {
+            staging_texture,
+            bind_group,
+            render_targets,
+            size,
+        }
+    }
+
+    pub fn upload_and_render(
+        &self,
+        surface: &OverlayUiSurface,
+        rgba_bytes: &[u8],
+        swapchain_index: u32,
+    ) {
+        let expected_len = (surface.size.x as usize) * (surface.size.y as usize) * 4;
+        assert_eq!(
+            rgba_bytes.len(),
+            expected_len,
+            "overlay UI RGBA buffer size mismatch for {}x{}",
+            surface.size.x,
+            surface.size.y
+        );
+
+        let Some(target_view) = surface.render_targets.get(swapchain_index as usize) else {
+            return;
+        };
+
+        self.context.queue.write_texture(
+            TexelCopyTextureInfo {
+                texture: &surface.staging_texture,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            rgba_bytes,
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(surface.size.x * 4),
+                rows_per_image: Some(surface.size.y),
+            },
+            Extent3d {
+                width: surface.size.x,
+                height: surface.size.y,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        let mut encoder = self
+            .context
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("overlay_ui_encoder"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("overlay_ui_pass"),
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Operations {
+                        load: LoadOp::Clear(Color::TRANSPARENT),
+                        store: StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &surface.bind_group, &[]);
+            pass.draw(0..4, 0..1);
+        }
+        self.context.queue.submit(Some(encoder.finish()));
     }
 }

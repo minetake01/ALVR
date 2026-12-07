@@ -532,13 +532,16 @@ impl StreamContext {
             clientside_post_processing,
         );
 
-        self.overlay.update_decoded_frame();
         let (head_pose, wrist_poses) = *self.latest_overlay_poses.read();
+        let ui_surfaces = self
+            .overlay
+            .update_frame(head_pose, wrist_poses[0], wrist_poses[1]);
         let overlay_layers = self.overlay.build_layers(
             &self.stage_reference_space,
             head_pose,
             wrist_poses[0],
             wrist_poses[1],
+            &ui_surfaces,
         );
 
         (layer, overlay_layers, openxr_display_time)

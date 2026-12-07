@@ -1,6 +1,6 @@
-use crate::traits::{NotificationBackend, SystemStatusBackend};
+use crate::traits::SystemStatusBackend;
 use alvr_common::anyhow::Result;
-use alvr_overlay_protocol::{AudioDeviceVolume, HostNotification, HostSystemStatus};
+use alvr_overlay_protocol::{AudioDeviceVolume, HostSystemStatus};
 use chrono::Local;
 use windows::Win32::{
     Media::Audio::{
@@ -97,14 +97,5 @@ impl SystemStatusBackend for Win32SystemStatusBackend {
             }
         }
         Ok(())
-    }
-}
-
-/// Placeholder Windows notification backend (Phase 2 wires WinRT `UserNotificationListener`).
-pub struct Win32NotificationBackend;
-
-impl NotificationBackend for Win32NotificationBackend {
-    fn drain_notifications(&mut self) -> Vec<HostNotification> {
-        Vec::new()
     }
 }

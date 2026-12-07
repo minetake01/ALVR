@@ -204,6 +204,50 @@ pub fn spawn_pose_in_front_of_head(head_pose: Pose, distance_meters: f32) -> Pos
     }
 }
 
+/// Computes a horizon-leveled (roll-free) orientation facing `viewer_pos` from `panel_pos`,
+/// giving smooth window placement without accidental sideways tilt.
+pub fn face_viewer_horizon_level(panel_pos: Vec3, viewer_pos: Vec3) -> Quat {
+    let to_viewer = viewer_pos - panel_pos;
+    let horiz_len = to_viewer.x.hypot(to_viewer.z);
+    if horiz_len < 1e-4 {
+        return Quat::IDENTITY;
+    }
+    let yaw = to_viewer.x.atan2(to_viewer.z);
+    let pitch = (-to_viewer.y).atan2(horiz_len).clamp(-0.65, 0.65);
+    (Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch)).normalize()
+}
+
+/// Computes pose + length for a thin billboarded `XrCompositionLayerQuad` laser beam stretching
+/// from `origin` to `target` with its front face (+Z) rotated toward `viewer_pos`.
+pub fn laser_beam_quad_pose(origin: Vec3, target: Vec3, viewer_pos: Vec3) -> Option<(Pose, f32)> {
+    let delta = target - origin;
+    let length = delta.length();
+    if length < 0.02 {
+        return None;
+    }
+    let midpoint = (origin + target) * 0.5;
+    // Quad height (+Y) aligns along the beam axis; +Z faces the viewer around the beam axis.
+    let y_axis = delta / length;
+    let to_viewer = (viewer_pos - midpoint).normalize_or_zero();
+    let mut x_axis = y_axis.cross(to_viewer);
+    if x_axis.length_squared() < 1e-5 {
+        x_axis = y_axis.cross(Vec3::X);
+        if x_axis.length_squared() < 1e-5 {
+            x_axis = y_axis.cross(Vec3::Z);
+        }
+    }
+    let x_axis = x_axis.normalize();
+    let z_axis = x_axis.cross(y_axis).normalize();
+    let rot = Quat::from_mat3(&alvr_common::glam::Mat3::from_cols(x_axis, y_axis, z_axis));
+    Some((
+        Pose {
+            orientation: rot.normalize(),
+            position: midpoint,
+        },
+        length,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

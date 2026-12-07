@@ -1200,10 +1200,18 @@ pub fn poll_overlay_hand_inputs(
             })
             .map(|loc| crate::from_xr_pose(loc.pose))
             .or_else(|| {
-                // Fall back to hand-tracking index proximal -> tip ray when controllers are down.
+                // Hand-tracking ergonomic pointing ray: INDEX_PROXIMAL (7) -> INDEX_TIP (10)
                 let joints = hand_data[idx].skeleton_joints?;
-                let wrist = joints[1];
-                Some(wrist)
+                let origin = joints[7].position;
+                let dir = (joints[10].position - origin).normalize_or_zero();
+                if dir.length_squared() < 1e-4 {
+                    return Some(joints[1]);
+                }
+                let orientation = Quat::from_rotation_arc(Vec3::NEG_Z, dir).normalize();
+                Some(Pose {
+                    orientation,
+                    position: joints[10].position,
+                })
             });
 
         let wrist_pose = hand_data[idx]

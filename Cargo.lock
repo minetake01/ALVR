@@ -387,10 +387,12 @@ dependencies = [
 name = "alvr_overlay_client"
 version = "21.0.0-dev17"
 dependencies = [
+ "ab_glyph",
  "alvr_common",
  "alvr_overlay_protocol",
  "alvr_packets",
  "alvr_session",
+ "serde_json",
 ]
 
 [[package]]

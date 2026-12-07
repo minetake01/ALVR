@@ -21,6 +21,7 @@ use wgpu::{
 
 pub const SDR_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 pub const SDR_FORMAT_GL: u32 = gl::RGBA8;
+pub const SRGB_FORMAT_GL: u32 = gl::SRGB8_ALPHA8;
 pub const GL_TEXTURE_EXTERNAL_OES: u32 = 0x8D65;
 pub const MAX_IMMEDIATE_SIZE: u32 = 128;
 

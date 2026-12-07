@@ -29,7 +29,7 @@ fn create_platform_backends() -> Result<PlatformBackends> {
         encoder: Box::new(win32::nvenc::NvencEncoderBackend::new()),
         input: Box::new(win32::input::Win32InputInjector::new()),
         system: Box::new(win32::system::Win32SystemStatusBackend::new()),
-        notifications: Box::new(win32::system::Win32NotificationBackend),
+        notifications: Box::new(win32::notifications::Win32NotificationBackend::new()),
     })
 }
 

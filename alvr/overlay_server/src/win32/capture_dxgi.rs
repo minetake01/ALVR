@@ -1,4 +1,7 @@
-use crate::traits::CaptureBackend;
+use crate::{
+    traits::CaptureBackend,
+    win32::capture_wgc::{ActiveWgcWindowTile, enumerate_capturable_windows, window_desktop_rect},
+};
 use alvr_common::{
     anyhow::{Context, Result, anyhow, bail},
     glam::UVec2,
@@ -146,6 +149,7 @@ pub struct DxgiCaptureBackend {
     atlas_resolution: UVec2,
     monitors: Vec<MonitorDescriptor>,
     active_tiles: Vec<ActiveMonitorTile>,
+    active_wgc_tiles: Vec<ActiveWgcWindowTile>,
     source_rects: HashMap<CaptureSourceId, (i32, i32, u32, u32)>,
 }
 
@@ -177,6 +181,7 @@ impl DxgiCaptureBackend {
             atlas_resolution: UVec2::ZERO,
             monitors: Vec::new(),
             active_tiles: Vec::new(),
+            active_wgc_tiles: Vec::new(),
             source_rects: HashMap::new(),
         };
 
@@ -383,12 +388,47 @@ impl DxgiCaptureBackend {
             self.nv_context.PSSetShaderResources(0, Some(&[None]));
         }
     }
+
+    fn blit_wgc_tile(&self, tile: &ActiveWgcWindowTile) {
+        let Some(rtv) = &self.atlas_rtv else {
+            return;
+        };
+        let Some(srv) = &tile.nvidia_source_srv else {
+            return;
+        };
+
+        let viewport = D3D11_VIEWPORT {
+            TopLeftX: tile.atlas_rect.x as f32,
+            TopLeftY: tile.atlas_rect.y as f32,
+            Width: tile.atlas_rect.width as f32,
+            Height: tile.atlas_rect.height as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+
+        unsafe {
+            self.nv_context
+                .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            self.nv_context.OMSetBlendState(None, None, 0xFFFFFFFF);
+            self.nv_context.RSSetViewports(Some(&[viewport]));
+            self.nv_context
+                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            self.nv_context.VSSetShader(&self.vs, None);
+            self.nv_context.PSSetShader(&self.ps, None);
+            self.nv_context
+                .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            self.nv_context
+                .PSSetShaderResources(0, Some(&[Some(srv.clone())]));
+            self.nv_context.Draw(4, 0);
+            self.nv_context.PSSetShaderResources(0, Some(&[None]));
+        }
+    }
 }
 
 impl CaptureBackend for DxgiCaptureBackend {
     fn enumerate_sources(&mut self) -> Result<Vec<CaptureSourceInfo>> {
         self.refresh_monitors()?;
-        Ok(self
+        let mut sources: Vec<CaptureSourceInfo> = self
             .monitors
             .iter()
             .map(|m| CaptureSourceInfo {
@@ -397,54 +437,65 @@ impl CaptureBackend for DxgiCaptureBackend {
                 resolution: m.resolution(),
                 is_primary: m.is_primary,
             })
-            .collect())
+            .collect();
+        sources.extend(enumerate_capturable_windows());
+        Ok(sources)
     }
 
     fn configure_atlas(&mut self, layout: &AtlasLayout) -> Result<()> {
         self.refresh_monitors()?;
         self.ensure_atlas_texture(layout.atlas_resolution)?;
         self.active_tiles.clear();
+        self.active_wgc_tiles.clear();
 
         for tile in &layout.tiles {
-            let desc = self
-                .monitors
-                .iter()
-                .find(|m| m.source_id == tile.source_id)
-                .cloned()
-                .ok_or_else(|| {
-                    anyhow!(
-                        "Requested capture source {:?} is not an available DXGI monitor",
-                        tile.source_id
-                    )
-                })?;
+            match &tile.source_id {
+                CaptureSourceId::Monitor { .. } => {
+                    let desc = self
+                        .monitors
+                        .iter()
+                        .find(|m| m.source_id == tile.source_id)
+                        .cloned()
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "Requested capture source {:?} is not an available DXGI monitor",
+                                tile.source_id
+                            )
+                        })?;
 
-            let is_same_device = desc.adapter_index == self.nv_adapter_index;
-            let (capture_device, capture_context) = if is_same_device {
-                (self.nv_device.clone(), self.nv_context.clone())
-            } else {
-                info!(
-                    "Monitor {} is on adapter {} (vendor 0x{:04X}); enabling cross-adapter staging to NVIDIA encoder",
-                    desc.title, desc.adapter_index, desc.adapter_vendor_id
-                );
-                let adapter = unsafe { self.factory.EnumAdapters1(desc.adapter_index) }?;
-                create_d3d11_device(&adapter)?
-            };
+                    let is_same_device = desc.adapter_index == self.nv_adapter_index;
+                    let (capture_device, capture_context) = if is_same_device {
+                        (self.nv_device.clone(), self.nv_context.clone())
+                    } else {
+                        info!(
+                            "Monitor {} is on adapter {} (vendor 0x{:04X}); enabling cross-adapter staging to NVIDIA encoder",
+                            desc.title, desc.adapter_index, desc.adapter_vendor_id
+                        );
+                        let adapter = unsafe { self.factory.EnumAdapters1(desc.adapter_index) }?;
+                        create_d3d11_device(&adapter)?
+                    };
 
-            let duplication = self.create_duplication(&desc, &capture_device)?;
+                    let duplication = self.create_duplication(&desc, &capture_device)?;
 
-            self.active_tiles.push(ActiveMonitorTile {
-                descriptor: desc,
-                atlas_rect: tile.atlas_rect,
-                capture_device,
-                capture_context,
-                is_same_device,
-                duplication: Some(duplication),
-                nvidia_source_tex: None,
-                nvidia_source_srv: None,
-                cross_adapter_staging: None,
-                cursor: CursorState::default(),
-                has_ever_acquired: false,
-            });
+                    self.active_tiles.push(ActiveMonitorTile {
+                        descriptor: desc,
+                        atlas_rect: tile.atlas_rect,
+                        capture_device,
+                        capture_context,
+                        is_same_device,
+                        duplication: Some(duplication),
+                        nvidia_source_tex: None,
+                        nvidia_source_srv: None,
+                        cross_adapter_staging: None,
+                        cursor: CursorState::default(),
+                        has_ever_acquired: false,
+                    });
+                }
+                CaptureSourceId::Window { hwnd } => {
+                    let wgc_tile = ActiveWgcWindowTile::new(&self.nv_device, *hwnd, tile.atlas_rect)?;
+                    self.active_wgc_tiles.push(wgc_tile);
+                }
+            }
         }
 
         if let Some(rtv) = &self.atlas_rtv {
@@ -571,9 +622,22 @@ impl CaptureBackend for DxgiCaptureBackend {
             }
         }
 
+        for wgc in &mut self.active_wgc_tiles {
+            match wgc.acquire_latest(&self.nv_device, &self.nv_context) {
+                Ok(true) => any_dirty = true,
+                Ok(false) => {}
+                Err(e) => {
+                    warn!("WGC window 0x{:X} capture error: {e:#}", wgc.hwnd);
+                }
+            }
+        }
+
         if any_dirty {
             for tile in &self.active_tiles {
                 self.blit_tile_and_cursor(tile);
+            }
+            for wgc in &self.active_wgc_tiles {
+                self.blit_wgc_tile(wgc);
             }
             unsafe { self.nv_context.Flush() };
         }
@@ -592,7 +656,10 @@ impl CaptureBackend for DxgiCaptureBackend {
     }
 
     fn source_desktop_rect(&self, source: &CaptureSourceId) -> Option<(i32, i32, u32, u32)> {
-        self.source_rects.get(source).copied()
+        match source {
+            CaptureSourceId::Monitor { .. } => self.source_rects.get(source).copied(),
+            CaptureSourceId::Window { hwnd } => window_desktop_rect(*hwnd),
+        }
     }
 }
 

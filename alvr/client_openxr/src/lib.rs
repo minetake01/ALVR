@@ -222,6 +222,7 @@ pub fn entry_point() {
     {
         selected_exts.khr_android_create_instance = true;
     }
+    selected_exts.khr_composition_layer_color_scale_bias = true;
     selected_exts.khr_composition_layer_cylinder = true;
     selected_exts.khr_convert_timespec_time = true;
     selected_exts.khr_opengl_es_enable = true;
