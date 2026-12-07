@@ -7,7 +7,7 @@ use alvr_common::{
     Pose,
     anyhow::Result,
     error,
-    glam::{Quat, UVec2},
+    glam::UVec2,
     info,
     parking_lot::Mutex,
 };
@@ -16,7 +16,7 @@ use alvr_graphics::{
 };
 use alvr_overlay_client::{
     OverlayManager, RenderOverlayPanel, RenderUiSurface, UiSurfaceKind, cylinder_central_angle,
-    cylinder_layer_pose, laser_beam_quad_pose,
+    cylinder_layer_pose, laser,
     ui_widgets::{
         GLOBAL_SETTINGS_TEX_H, GLOBAL_SETTINGS_TEX_W, KEYBOARD_TEX_H, KEYBOARD_TEX_W,
         METRICS_TEX_H, METRICS_TEX_W, NOTIF_TEX_H, NOTIF_TEX_W, PICKER_TEX_H, PICKER_TEX_W,
@@ -36,8 +36,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CURSOR_TEX_SIZE: u32 = 64;
-const BEAM_TEX_SIZE: u32 = 16;
+const CURSOR_TEX_SIZE: u32 = laser::RETICLE_TEX_SIZE;
+const BEAM_TEX_SIZE: u32 = laser::BEAM_TEX_SIZE;
 
 pub enum OverlayLayerItem<'a> {
     Quad(xr::CompositionLayerQuad<'a, xr::OpenGlEs>),
@@ -157,7 +157,7 @@ impl OpenXrOverlayPipeline {
             &ui_renderer,
             CURSOR_TEX_SIZE,
             ui_swapchain_format,
-            &generate_reticle_rgba(CURSOR_TEX_SIZE),
+            &laser::reticle_rgba(),
         );
         let beam_swapchain = create_static_quad_swapchain(
             &xr_session,
@@ -165,7 +165,7 @@ impl OpenXrOverlayPipeline {
             &ui_renderer,
             BEAM_TEX_SIZE,
             ui_swapchain_format,
-            &generate_beam_rgba(BEAM_TEX_SIZE),
+            &laser::beam_rgba(),
         );
 
         let mut ui_slots = HashMap::new();
@@ -677,62 +677,37 @@ impl OpenXrOverlayPipeline {
             },
         };
 
-        for laser in lasers.into_iter().flatten() {
-            if let Some((beam_pose, beam_len)) =
-                laser_beam_quad_pose(laser.origin, laser.target, head_pose.position)
-            {
-                let beam_width = 0.0018 + laser.press_t * 0.0009;
-                let beam_quad = xr::CompositionLayerQuad::new()
-                    .layer_flags(
-                        xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
-                            | xr::CompositionLayerFlags::UNPREMULTIPLIED_ALPHA,
-                    )
-                    .space(stage_space)
-                    .eye_visibility(xr::EyeVisibility::BOTH)
-                    .sub_image(
-                        xr::SwapchainSubImage::new()
-                            .swapchain(&self.beam_swapchain)
-                            .image_array_index(0)
-                            .image_rect(beam_rect),
-                    )
-                    .pose(crate::to_xr_pose(beam_pose))
-                    .size(xr::Extent2Df {
-                        width: beam_width,
-                        height: beam_len,
-                    });
-                layers.push(OverlayLayerItem::Quad(beam_quad));
+        for visual in lasers.into_iter().flatten() {
+            let quads = laser::beam_quad(&visual, head_pose.position)
+                .map(|q| (q, &self.beam_swapchain, beam_rect))
+                .into_iter()
+                .chain([(
+                    laser::reticle_quad(&visual, head_pose.position),
+                    &self.cursor_swapchain,
+                    cursor_rect,
+                )]);
+            for (q, swapchain, rect) in quads {
+                layers.push(OverlayLayerItem::Quad(
+                    xr::CompositionLayerQuad::new()
+                        .layer_flags(
+                            xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
+                                | xr::CompositionLayerFlags::UNPREMULTIPLIED_ALPHA,
+                        )
+                        .space(stage_space)
+                        .eye_visibility(xr::EyeVisibility::BOTH)
+                        .sub_image(
+                            xr::SwapchainSubImage::new()
+                                .swapchain(swapchain)
+                                .image_array_index(0)
+                                .image_rect(rect),
+                        )
+                        .pose(crate::to_xr_pose(q.pose))
+                        .size(xr::Extent2Df {
+                            width: q.width,
+                            height: q.height,
+                        }),
+                ));
             }
-
-            let to_viewer = (head_pose.position - laser.target).normalize_or_zero();
-            let cursor_pos = laser.target + to_viewer * 0.003;
-            let yaw = to_viewer.x.atan2(to_viewer.z);
-            let cursor_pose = Pose {
-                orientation: Quat::from_rotation_y(yaw),
-                position: cursor_pos,
-            };
-            // Tactile 110ms ease-out contraction on press (12.5 mm -> 9.0 mm)
-            let reticle_size = 0.0125 - laser.press_t * 0.0035;
-
-            let quad = xr::CompositionLayerQuad::new()
-                .layer_flags(
-                    xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
-                        | xr::CompositionLayerFlags::UNPREMULTIPLIED_ALPHA,
-                )
-                .space(stage_space)
-                .eye_visibility(xr::EyeVisibility::BOTH)
-                .sub_image(
-                    xr::SwapchainSubImage::new()
-                        .swapchain(&self.cursor_swapchain)
-                        .image_array_index(0)
-                        .image_rect(cursor_rect),
-                )
-                .pose(crate::to_xr_pose(cursor_pose))
-                .size(xr::Extent2Df {
-                    width: reticle_size,
-                    height: reticle_size,
-                });
-
-            layers.push(OverlayLayerItem::Quad(quad));
         }
 
         layers
@@ -756,52 +731,4 @@ fn create_static_quad_swapchain(
     ui_renderer.upload_and_render(&surface, rgba, idx);
     swapchain.release_image().unwrap();
     swapchain
-}
-
-fn generate_beam_rgba(size: u32) -> Vec<u8> {
-    let mut buf = vec![0u8; (size * size * 4) as usize];
-    let center = (size as f32 - 1.0) * 0.5;
-    for y in 0..size {
-        for x in 0..size {
-            let dx = ((x as f32 - center) / center.max(1.0)).abs();
-            let alpha = (1.0 - dx * dx).clamp(0.0, 1.0);
-            let off = ((y * size + x) * 4) as usize;
-            // Optical Slate frost-white beam with subtle indigo tint
-            buf[off] = 224;
-            buf[off + 1] = 234;
-            buf[off + 2] = 252;
-            buf[off + 3] = (alpha * 205.0) as u8;
-        }
-    }
-    buf
-}
-
-fn generate_reticle_rgba(size: u32) -> Vec<u8> {
-    let mut buf = vec![0u8; (size * size * 4) as usize];
-    let center = (size as f32 - 1.0) * 0.5;
-    let outer_r = size as f32 * 0.42;
-    let core_r = size as f32 * 0.28;
-
-    for y in 0..size {
-        for x in 0..size {
-            let dx = x as f32 - center;
-            let dy = y as f32 - center;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let off = ((y * size + x) * 4) as usize;
-
-            if dist <= core_r {
-                buf[off] = 244;
-                buf[off + 1] = 248;
-                buf[off + 2] = 255;
-                buf[off + 3] = 252;
-            } else if dist <= outer_r {
-                let edge_alpha = ((outer_r - dist) / (outer_r - core_r).max(1.0)).clamp(0.0, 1.0);
-                buf[off] = 17;
-                buf[off + 1] = 19;
-                buf[off + 2] = 24;
-                buf[off + 3] = (edge_alpha * 225.0) as u8;
-            }
-        }
-    }
-    buf
 }

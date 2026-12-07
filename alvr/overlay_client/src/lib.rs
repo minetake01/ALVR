@@ -1,5 +1,6 @@
 pub mod geometry;
 pub mod input_mask;
+pub mod laser;
 pub mod motion;
 pub mod state;
 pub mod storage;
@@ -14,5 +15,5 @@ pub use geometry::{
 pub use input_mask::{HandSide, InputMaskState};
 pub use state::{
     HandOverlayInput, LaserVisual, OverlayManager, RenderOverlayPanel, RenderUiSurface,
-    UiSurfaceKind,
+    UiButtonInfo, UiSurfaceKind,
 };

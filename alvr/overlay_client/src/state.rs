@@ -18,9 +18,10 @@ use crate::{
         build_wrist_menu_buttons, build_wrist_watch_buttons, hit_test_buttons,
         render_global_settings, render_keyboard, render_metrics_panel, render_notification,
         render_panel_settings, render_source_picker, render_toolbar, render_wrist_menu,
-        render_wrist_watch,
+        render_wrist_watch, UiButton,
     },
 };
+use serde::Serialize;
 use alvr_common::{
     Pose,
     glam::{Quat, UVec2, Vec2, Vec3},
@@ -91,7 +92,7 @@ pub struct RenderOverlayPanel {
     pub hovered: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 pub enum UiSurfaceKind {
     Toolbar,
     PanelSettings,
@@ -113,6 +114,16 @@ pub struct RenderUiSurface {
     pub texture_size: UVec2,
     /// Present only when the surface visuals changed and need re-upload to its swapchain.
     pub updated_rgba: Option<Vec<u8>>,
+}
+
+/// Button metadata exposed for automated UI testing.
+#[derive(Clone, Debug, Serialize)]
+pub struct UiButtonInfo {
+    pub label: String,
+    pub icon: Option<String>,
+    /// Normalized `(u0, v0, u1, v1)`; `(0, 0)` is the top-left of the surface.
+    pub rect_uv: [f32; 4],
+    pub is_slider: bool,
 }
 
 /// Laser ray visual state for rendering 3D laser beam + tactile press reticle.
@@ -1438,6 +1449,75 @@ impl OverlayManager {
                 Some(idx)
             }
             UiSurfaceKind::Notification => None,
+        }
+    }
+
+    /// Labels and normalized rects of the buttons currently shown on a UI surface, for automated
+    /// testing (an agent can aim the laser at a button by name instead of guessing coordinates).
+    pub fn ui_buttons(&self, kind: UiSurfaceKind) -> Vec<UiButtonInfo> {
+        fn collect<A: Clone>(buttons: &[UiButton<A>]) -> Vec<UiButtonInfo> {
+            buttons
+                .iter()
+                .map(|b| UiButtonInfo {
+                    label: b.label.clone(),
+                    icon: b.icon.map(|i| format!("{i:?}")),
+                    rect_uv: b.rect_uv,
+                    is_slider: b.slider_value.is_some(),
+                })
+                .collect()
+        }
+
+        match kind {
+            UiSurfaceKind::Toolbar => {
+                let Some(panel) = self
+                    .focused_panel
+                    .or_else(|| self.panels.iter().find(|p| p.visible).map(|p| p.id))
+                    .and_then(|id| self.panels.iter().find(|p| p.id == id))
+                else {
+                    return vec![];
+                };
+                let (title, tag) = self.source_labels_for(&panel.source_id);
+                collect(&build_toolbar_buttons(
+                    panel,
+                    &title,
+                    &tag,
+                    self.extras_for(panel.id).pinned,
+                    self.settings_panel == Some(panel.id),
+                ))
+            }
+            UiSurfaceKind::PanelSettings => self
+                .settings_panel
+                .and_then(|id| self.panels.iter().find(|p| p.id == id))
+                .map(|panel| collect(&build_settings_buttons(panel, self.extras_for(panel.id))))
+                .unwrap_or_default(),
+            UiSurfaceKind::WristWatch => collect(&build_wrist_watch_buttons(
+                self.visible,
+                self.keyboard_open,
+                self.wrist_menu_open,
+            )),
+            UiSurfaceKind::WristMenu => collect(&build_wrist_menu_buttons(
+                self.system_status.audio.muted,
+                self.system_status.audio.master_volume,
+                self.metrics_open,
+                self.global_settings_open,
+                &self.panels,
+            )),
+            UiSurfaceKind::SourcePicker => {
+                collect(&build_picker_buttons(&self.available_sources, self.picker_page))
+            }
+            UiSurfaceKind::Keyboard => collect(&build_keyboard_buttons(
+                self.kb_shift,
+                self.kb_ctrl,
+                self.kb_alt,
+                self.keyboard_move_locked,
+                &self.ime_state,
+            )),
+            UiSurfaceKind::Metrics => collect(&build_metrics_buttons(self.metrics_pinned)),
+            UiSurfaceKind::GlobalSettings => collect(&build_global_settings_buttons(
+                self.global_settings_tab,
+                self.prefs,
+            )),
+            UiSurfaceKind::Notification => vec![],
         }
     }
 

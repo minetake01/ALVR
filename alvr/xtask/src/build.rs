@@ -349,7 +349,117 @@ pub fn build_android_client_openxr_lib(profile: Profile, link_stdcpp: bool) {
     build_android_lib_impl("client_openxr", profile, link_stdcpp, false)
 }
 
+/// Restores the original client_openxr Cargo.toml when dropped (also on panic).
+struct ManifestRestoreGuard {
+    path: PathBuf,
+    original: String,
+}
+
+impl Drop for ManifestRestoreGuard {
+    fn drop(&mut self) {
+        fs::write(&self.path, &self.original).unwrap();
+    }
+}
+
+/// Locate the Meta XR Operator standalone bundle. `XR_OPERATOR_DIR` takes precedence, otherwise
+/// the newest version installed by `metavr tools install xroperator` is used.
+fn find_xr_operator_dir() -> PathBuf {
+    if let Ok(dir) = env::var("XR_OPERATOR_DIR") {
+        return PathBuf::from(dir);
+    }
+
+    let tools_dir = PathBuf::from(env::var("APPDATA").expect("APPDATA not set"))
+        .join("metavr/tools/meta-xr-operator");
+    let mut candidates = fs::read_dir(&tools_dir)
+        .unwrap_or_else(|_| {
+            panic!(
+                "Meta XR Operator not found in {}. Run `metavr tools install xroperator` or set XR_OPERATOR_DIR",
+                tools_dir.display()
+            )
+        })
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.join("android").is_dir())
+        .collect::<Vec<_>>();
+    candidates.sort();
+
+    candidates
+        .pop()
+        .expect("No Meta XR Operator bundle with an android/ folder found")
+}
+
+/// Stage OpenXR loaders + Meta XR Operator API layer and point the client manifest at them.
+/// Debug-only: the layer opens an MCP server (port 8720) that can drive the app.
+fn prepare_xr_operator_manifest(build_dir: &std::path::Path) -> ManifestRestoreGuard {
+    let operator_android_dir = find_xr_operator_dir().join("android");
+    println!(
+        "Bundling Meta XR Operator from {}",
+        operator_android_dir.display()
+    );
+
+    let staging_dir = build_dir.join("xr_operator_staging");
+    fs::remove_dir_all(&staging_dir).ok();
+    let libs_dir = staging_dir.join("libs/arm64-v8a");
+    let layers_dir = staging_dir.join("assets/openxr/1/api_layers/implicit.d");
+    fs::create_dir_all(&libs_dir).unwrap();
+    fs::create_dir_all(&layers_dir).unwrap();
+
+    let loaders_dir = afs::deps_dir().join("android_openxr/arm64-v8a");
+    for entry in fs::read_dir(&loaders_dir).unwrap_or_else(|_| {
+        panic!(
+            "{} missing, run `cargo xtask prepare-deps --platform android` first",
+            loaders_dir.display()
+        )
+    }) {
+        let path = entry.unwrap().path();
+        fs::copy(&path, libs_dir.join(path.file_name().unwrap())).unwrap();
+    }
+
+    for entry in fs::read_dir(&operator_android_dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        if name.starts_with("libXrApiLayer_METAX_operator") && name.ends_with(".so") {
+            fs::copy(&path, libs_dir.join(&name)).unwrap();
+        } else if name.starts_with("XrApiLayer_METAX_operator") && name.ends_with(".json") {
+            fs::copy(&path, layers_dir.join(&name)).unwrap();
+        }
+    }
+
+    let manifest_path = afs::crate_dir("client_openxr").join("Cargo.toml");
+    let original = fs::read_to_string(&manifest_path).unwrap();
+    let guard = ManifestRestoreGuard {
+        path: manifest_path.clone(),
+        original: original.clone(),
+    };
+
+    let staging = staging_dir.to_string_lossy().replace('\\', "/");
+    let runtime_libs_line = r#"runtime_libs = "../../deps/android_openxr""#;
+    assert!(
+        original.contains(runtime_libs_line),
+        "client_openxr Cargo.toml layout changed; update prepare_xr_operator_manifest"
+    );
+    let mut modified = original.replace(
+        runtime_libs_line,
+        &format!("runtime_libs = \"{staging}/libs\"\nassets = \"{staging}/assets\""),
+    );
+    // Unlocks the controller/pose automation tools (requires debug.oculus.experimentalEnabled=1)
+    modified.push_str(
+        "\n[[package.metadata.android.uses_feature]]\nname = \"com.oculus.experimental.enabled\"\nrequired = false\n",
+    );
+    fs::write(&manifest_path, modified).unwrap();
+
+    guard
+}
+
 pub fn build_android_client(profile: Profile) {
+    build_android_client_with_options(profile, false);
+}
+
+pub fn build_android_client_with_options(profile: Profile, xr_operator: bool) {
+    assert!(
+        !xr_operator || matches!(profile, Profile::Debug),
+        "--xr-operator is only allowed for debug builds"
+    );
+
     let sh = Shell::new().unwrap();
 
     let mut flags = vec![];
@@ -408,6 +518,8 @@ pub fn build_android_client(profile: Profile) {
         }
     }
 
+    let manifest_guard = xr_operator.then(|| prepare_xr_operator_manifest(&build_dir));
+
     let _push_guard = sh.push_dir(afs::crate_dir("client_openxr"));
     cmd!(
         sh,
@@ -416,11 +528,18 @@ pub fn build_android_client(profile: Profile) {
     .run()
     .unwrap();
 
+    drop(manifest_guard);
+
+    let output_name = if xr_operator {
+        format!("{ARTIFACT_NAME}_xr_operator.apk")
+    } else {
+        format!("{ARTIFACT_NAME}.apk")
+    };
     sh.copy_file(
         afs::target_dir()
             .join(profile.to_string())
             .join("apk/alvr_client_openxr.apk"),
-        build_dir.join(format!("{ARTIFACT_NAME}.apk")),
+        build_dir.join(output_name),
     )
     .unwrap();
 }

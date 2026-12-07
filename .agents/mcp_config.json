@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "metavr": {
+      "command": "metavr",
+      "args": ["mcp", "server"],
+      "timeoutSeconds": 600
+    }
+  }
+}

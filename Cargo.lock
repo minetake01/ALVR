@@ -397,6 +397,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "alvr_overlay_harness"
+version = "21.0.0-dev17"
+dependencies = [
+ "alvr_common",
+ "alvr_overlay_client",
+ "alvr_overlay_protocol",
+ "openxr",
+ "serde",
+ "serde_json",
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "alvr_overlay_protocol"
 version = "21.0.0-dev17"
 dependencies = [

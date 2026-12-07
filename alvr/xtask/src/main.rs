@@ -57,6 +57,9 @@ FLAGS:
     --all-targets       For prepare-deps and build-client-lib subcommand, will build for all android supported ABI targets
     --meta-store        For package-client subcommand, build for Meta Store
     --pico-store        For package-client subcommand, build for Pico Store
+    --xr-operator       For build-client subcommand (debug only), bundle the Meta XR Operator
+                        OpenXR API layer for AI-driven testing. Bundle path: XR_OPERATOR_DIR or
+                        the latest `metavr tools install xroperator` install
 
 ARGS:
     --platform <NAME>   Can be one of: windows, linux, macos, android. Can be omitted
@@ -184,6 +187,7 @@ fn main() {
         let keep_config = args.contains("--keep-config");
         let link_stdcpp = !args.contains("--no-stdcpp");
         let all_targets = args.contains("--all-targets");
+        let xr_operator = args.contains("--xr-operator");
 
         let platform: Option<String> = args.opt_value_from_str("--platform").unwrap();
         let platform = platform.as_deref().map(|platform| match platform {
@@ -233,7 +237,7 @@ fn main() {
                 }
                 "build-launcher" => build::build_launcher(profile, false),
                 "build-server-lib" => build::build_server_lib(profile, None, false),
-                "build-client" => build::build_android_client(profile),
+                "build-client" => build::build_android_client_with_options(profile, xr_operator),
                 "build-client-lib" => {
                     build::build_android_client_core_lib(profile, link_stdcpp, all_targets)
                 }
