@@ -43,7 +43,11 @@ const MAX_PANELS: usize = 4;
 const MAX_NOTIFICATIONS: usize = 4;
 const METRICS_HISTORY_LEN: usize = 40;
 const NOTIFICATION_LIFETIME: Duration = Duration::from_secs(6);
-const WRIST_HOLD_VISIBLE: Duration = Duration::from_millis(1200);
+const WRIST_GAZE_DWELL: Duration = Duration::from_millis(90);
+const WRIST_GAZE_EXIT_GRACE: Duration = Duration::from_millis(180);
+const WRIST_INTERACT_GRACE: Duration = Duration::from_millis(320);
+const WRIST_GAZE_MIN_DIST_M: f32 = 0.14;
+const WRIST_GAZE_MAX_DIST_M: f32 = 0.68;
 const DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(360);
 const PINCH_PRESS_THRESHOLD_M: f32 = 0.022;
 const PINCH_RELEASE_THRESHOLD_M: f32 = 0.032;
@@ -208,6 +212,7 @@ pub struct OverlayManager {
     smoothed_rays: [Option<Ray>; 2],
 
     // Client overlay UI states
+    wrist_gaze_enter_since: Option<Instant>,
     wrist_visible_until: Option<Instant>,
     wrist_menu_open: bool,
     settings_panel: Option<OverlayId>,
@@ -320,6 +325,7 @@ impl OverlayManager {
             low_battery_alerted: false,
             next_local_notif_id: 900_000,
             smoothed_rays: [None; 2],
+            wrist_gaze_enter_since: None,
             wrist_visible_until: None,
             wrist_menu_open: false,
             settings_panel: None,
@@ -804,17 +810,42 @@ impl OverlayManager {
         }
         self.prev_quick_tap = quick_tap;
 
-        // 2. Compact Wrist Watch glance reveal (automatically on non-dominant wrist)
+        // 2. Gaze-only Wrist Watch reveal (strict cone + dwell + angular hysteresis)
         let left_wrist = hands[0].wrist_pose;
         let right_wrist = hands[1].wrist_pose;
-        let glance_dot = self.prefs.glance_sensitivity.dot_threshold();
-        if let Some(hw) = self.watch_host_wrist(left_wrist, right_wrist) {
-            let wrist_to_head = (head_pose.position - hw.position).normalize_or_zero();
-            let head_forward = (head_pose.orientation * Vec3::NEG_Z).normalize_or_zero();
-            let dist = head_pose.position.distance(hw.position);
-            if head_forward.dot(-wrist_to_head) > glance_dot && (0.12..=0.65).contains(&dist) {
-                self.wrist_visible_until = Some(now + WRIST_HOLD_VISIBLE);
+        let watch_pose_candidate = self.wrist_watch_pose(head_pose, left_wrist, right_wrist);
+        let currently_visible = self.wrist_watch_wanted(now);
+
+        if let Some(wp) = watch_pose_candidate {
+            if currently_visible {
+                let maintain_dot = self.prefs.glance_sensitivity.maintain_dot_threshold();
+                let looking_at_watch = is_gazing_at_point(head_pose, wp.position, maintain_dot);
+                let looking_at_menu = self.wrist_menu_open
+                    && is_gazing_at_point(
+                        head_pose,
+                        self.wrist_menu_pose(wp).position,
+                        maintain_dot,
+                    );
+                if looking_at_watch || looking_at_menu {
+                    let until = now + WRIST_GAZE_EXIT_GRACE;
+                    self.wrist_visible_until =
+                        Some(self.wrist_visible_until.map_or(until, |prev| prev.max(until)));
+                }
+            } else {
+                let enter_dot = self.prefs.glance_sensitivity.enter_dot_threshold();
+                if is_gazing_at_point(head_pose, wp.position, enter_dot) {
+                    let since = *self.wrist_gaze_enter_since.get_or_insert(now);
+                    if now.saturating_duration_since(since) >= WRIST_GAZE_DWELL {
+                        self.wrist_visible_until = Some(now + WRIST_GAZE_EXIT_GRACE);
+                        self.wrist_gaze_enter_since = None;
+                    }
+                } else {
+                    self.wrist_gaze_enter_since = None;
+                }
             }
+        } else {
+            self.wrist_gaze_enter_since = None;
+            self.wrist_visible_until = None;
         }
         if !self.wrist_watch_wanted(now) {
             self.wrist_menu_open = false;
@@ -1100,7 +1131,9 @@ impl OverlayManager {
                     });
 
                     if matches!(kind, UiSurfaceKind::WristWatch | UiSurfaceKind::WristMenu) {
-                        self.wrist_visible_until = Some(now + WRIST_HOLD_VISIBLE);
+                        let until = now + WRIST_INTERACT_GRACE;
+                        self.wrist_visible_until =
+                            Some(self.wrist_visible_until.map_or(until, |prev| prev.max(until)));
                     }
 
                     // Grabbable floating UI panels
@@ -2531,6 +2564,17 @@ impl OverlayManager {
     }
 }
 
+fn is_gazing_at_point(head_pose: Pose, target_pos: Vec3, min_dot: f32) -> bool {
+    let delta = target_pos - head_pose.position;
+    let dist = delta.length();
+    if !(WRIST_GAZE_MIN_DIST_M..=WRIST_GAZE_MAX_DIST_M).contains(&dist) {
+        return false;
+    }
+    let to_target = delta / dist;
+    let head_forward = (head_pose.orientation * Vec3::NEG_Z).normalize_or_zero();
+    head_forward.dot(to_target) >= min_dot
+}
+
 fn hash_values(vals: &[u64]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for &v in vals {
@@ -2731,5 +2775,90 @@ mod tests {
             |_| None,
         );
         assert!(mgr.panels[0].width_meters > initial_w + 0.3);
+    }
+
+    #[test]
+    fn wrist_watch_only_appears_when_deliberately_looked_at() {
+        let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
+        let head_forward = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(0.0, 1.65, 0.0),
+        };
+        // Natural resting left hand in front of torso (~28° below eye level, 0.42 m away)
+        let resting_wrist = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(-0.08, 1.38, -0.35),
+        };
+        let hands = [
+            HandOverlayInput {
+                wrist_pose: Some(resting_wrist),
+                ..Default::default()
+            },
+            HandOverlayInput::default(),
+        ];
+
+        let t0 = Instant::now();
+        // 1. Looking straight ahead never shows the watch, even over prolonged time
+        for step in 0..10 {
+            let t = t0 + Duration::from_millis(step * 40);
+            mgr.update_interaction(t, head_forward, hands, vec![], |_| None);
+            assert!(
+                !mgr.wrist_watch_wanted(t),
+                "watch must stay hidden when looking straight ahead"
+            );
+        }
+
+        // 2. Turn head directly toward the watch position
+        let watch_pos = mgr
+            .wrist_watch_pose(head_forward, Some(resting_wrist), None)
+            .unwrap()
+            .position;
+        let to_watch = (watch_pos - head_forward.position).normalize();
+        let head_looking_at_watch = Pose {
+            orientation: Quat::from_rotation_arc(Vec3::NEG_Z, to_watch),
+            position: head_forward.position,
+        };
+
+        // Brief 40 ms pass (< 90 ms dwell) must not flash the watch
+        let t_pass = t0 + Duration::from_millis(500);
+        mgr.update_interaction(t_pass, head_looking_at_watch, hands, vec![], |_| None);
+        assert!(!mgr.wrist_watch_wanted(t_pass));
+        mgr.update_interaction(
+            t_pass + Duration::from_millis(40),
+            head_looking_at_watch,
+            hands,
+            vec![],
+            |_| None,
+        );
+        assert!(!mgr.wrist_watch_wanted(t_pass + Duration::from_millis(40)));
+
+        // Sustained gaze (>= 90 ms dwell) reveals the watch
+        let t_reveal = t_pass + Duration::from_millis(100);
+        mgr.update_interaction(t_reveal, head_looking_at_watch, hands, vec![], |_| None);
+        assert!(mgr.wrist_watch_wanted(t_reveal));
+
+        // 3. Slight off-center gaze (~22°, inside 26° Normal maintain hysteresis) stays visible
+        // continuously even past the 180 ms exit grace.
+        let head_slight_offset = Pose {
+            orientation: head_looking_at_watch.orientation * Quat::from_rotation_x(22f32.to_radians()),
+            position: head_forward.position,
+        };
+        let mut t_hold = t_reveal;
+        for _ in 0..7 {
+            t_hold += Duration::from_millis(40);
+            mgr.update_interaction(t_hold, head_slight_offset, hands, vec![], |_| None);
+            assert!(
+                mgr.wrist_watch_wanted(t_hold),
+                "watch must stay open inside maintain hysteresis cone"
+            );
+        }
+
+        // 4. Looking back straight ahead hides the watch promptly after the short exit grace
+        let t_away = t_hold + Duration::from_millis(220);
+        mgr.update_interaction(t_away, head_forward, hands, vec![], |_| None);
+        assert!(
+            !mgr.wrist_watch_wanted(t_away),
+            "watch must hide promptly once user looks away"
+        );
     }
 }

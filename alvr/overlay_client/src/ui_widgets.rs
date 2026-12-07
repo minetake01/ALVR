@@ -169,11 +169,22 @@ pub enum GlanceSensitivity {
 }
 
 impl GlanceSensitivity {
-    pub fn dot_threshold(self) -> f32 {
+    /// Cosine of the half-angle gaze cone required to reveal the wrist watch.
+    pub fn enter_dot_threshold(self) -> f32 {
         match self {
-            Self::Tight => 0.86,
-            Self::Normal => 0.78,
-            Self::Wide => 0.66,
+            Self::Tight => 0.970,  // ~14° half-angle
+            Self::Normal => 0.951, // ~18° half-angle
+            Self::Wide => 0.914,   // ~24° half-angle
+        }
+    }
+
+    /// Cosine of the wider hysteresis half-angle cone that keeps an already-visible watch open
+    /// while reading or glancing up to its quick menu.
+    pub fn maintain_dot_threshold(self) -> f32 {
+        match self {
+            Self::Tight => 0.934,  // ~21° half-angle
+            Self::Normal => 0.899, // ~26° half-angle
+            Self::Wide => 0.848,   // ~32° half-angle
         }
     }
 }
