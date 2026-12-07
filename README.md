@@ -40,7 +40,9 @@ This fork combines both approaches inside ALVR:
 - **In-VR Overlay Settings (`Prefs`)**: Configure Right-Click mode (`Touch A/X + Trigger`, `Click A/X + Trigger`, `Direct B/Y`), animation mode (`Smooth` / `Instant`), wrist glance sensitivity, default panel shape/width, scroll speed, and overlay max FPS (`30 / 45 / 60`).
 - **Control Rail & 2-Column Panel Inspector**: Each focused panel shows a slim `[Source Pill ▾] [⚙] [✕]` rail below its bottom edge. Clicking `⚙` opens an origin-aware 2-column inspector (`World / HMD / Left / Right` anchor, `Pin Always`, `Lock Position`, `Curved Glass`, `View Only`, and live draggable sliders for `Size`, `Opacity`, `Brightness`, `Curvature`).
 - **Interruptible Spatial Animations**: GPU-composited `< 220 ms` ease-out transitions (`cubic-bezier(0.23, 1, 0.32, 1)`), origin-anchored popovers (`scale 0.94 → 1.0`), asymmetric fast exits, and zero animation on high-frequency typing/pointing.
-- **Full-Layout Virtual Keyboard & Japanese IME**: 6-row desktop keyboard (`Esc`, `F1–F12`, QWERTY, nav cluster, `Copy`/`Paste`, move lock) with `あ/A` (`Alt+Grave`) IME toggle, live Windows IMM32 composition & clickable candidate bar, and system CJK font fallback.
+- **Dual-Mode Virtual Keyboard (Compact 75% & Full-Size 100%, ANSI / JIS) + Standalone Numpad**: Switch between a 75% compact layout (`PrtSc`/`Ins`/`Del` top-right, inverted-T arrow cluster bottom-right, plus a pop-out floating **Numpad** overlay `[123]`) and a 100% full-size layout, with both **ANSI (US)** and **JIS (JP 109)** keymaps delegating text conversion directly to the OS. Uses O(1) incremental dirty-rect rendering and batched GPU uploads for rock-solid frame rates even during rapid key hover.
+- **Opt-In Local Voice Input (Speech-to-Text)**: Disabled by default with zero upfront downloads. Enable in **ALVR Dashboard → Overlay** to download and switch on demand between local models including **Whisper Small (Q5_1)**, **Whisper Large-v3-Turbo (Q5_0)**, **Kotoba-Whisper v2.0**, **Phonon-2 (EN)**, and **Phonon-2.5 (Multilingual)**, then dictate straight from the VR keyboard's mic button.
+- **ALVR Dashboard Overlay Tab**: Configure keyboard layout/mode, wrist gaze angle, right-click mode, FPS cap, notifications, microphone selection, and opt-in voice models directly from ALVR Dashboard, synced live to the headset (`overlay_host_config.json`).
 - **Windows Toast Notifications**: Forwards Windows notifications (`UserNotificationListener`) as non-intrusive head-up toasts.
 - **Hand Tracking**: Ergonomic index-finger pointing ray and thumb-index pinch click with hysteresis.
 - **Persistent Layout**: Saves panel positions, sizes, curvature, anchors, and opacity to `overlay_layout.json`.
@@ -93,9 +95,10 @@ To keep diffs against upstream ALVR minimal, overlay functionality is isolated i
 
 | Crate / File | Responsibility |
 | :--- | :--- |
-| `alvr/overlay_protocol` | Wire protocol (`OverlayClientPacket`, `OverlayServerPacket`), panel/atlas/IME/system-status/notification types |
-| `alvr/overlay_server` | Backend traits, `AtlasPacker`, `FramePacer`, Annex-B NAL parser, Win32 DXGI DD + WGC capture, NVENC FFI, Win32 input & IMM32 IME, WASAPI volume/battery, WinRT notifications |
-| `alvr/overlay_client` | Quad/Cylinder raycasting, `InputMaskState`, `OverlayManager`, SDF UI canvas (`ui_canvas.rs`) & widgets (`ui_widgets.rs`), layout persistence |
+| `alvr/overlay_protocol` | Wire protocol (`OverlayClientPacket`, `OverlayServerPacket`), panel/atlas/host-config/voice/system-status/notification types |
+| `alvr/overlay_server` | Backend traits, `AtlasPacker`, `FramePacer`, Annex-B NAL parser, Win32 DXGI DD + WGC capture, NVENC FFI, Win32 input injection, WASAPI volume/battery, WinRT notifications, opt-in local STT engine (`whisper.cpp` / `Phonon-2` & `2.5`) |
+| `alvr/overlay_client` | Quad/Cylinder raycasting, `InputMaskState`, `OverlayManager`, optimized SDF UI canvas (`ui_canvas.rs`) with O(1) dirty-rect caching, widgets (`ui_widgets.rs`), layout persistence |
+| `alvr/dashboard` | Dedicated `Overlay` tab in ALVR Dashboard for overlay preferences and opt-in voice model download/management |
 | `alvr/graphics/src/overlay.rs` | `OverlayAtlasRenderer` (OES → sRGB mipmapped swapchain) and `OverlayUiRenderer` (`wgpu` staging → FBO render pass, UBWC-safe on Adreno) |
 | `alvr/client_openxr/src/overlay.rs` | Dedicated 2nd `MediaCodec` decoder, OpenXR `Quad` / `CylinderKHR` + `XR_FB_composition_layer_settings` + `XR_KHR_composition_layer_color_scale_bias` submission |
 

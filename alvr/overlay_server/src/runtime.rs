@@ -1,8 +1,10 @@
 use crate::{
     atlas::{AtlasPacker, FramePacer},
+    host_config::{host_config_modified_time, load_host_config, save_host_config},
     traits::{
         CaptureBackend, EncoderBackend, InputInjector, NotificationBackend, SystemStatusBackend,
     },
+    voice::VoiceSessionController,
 };
 use alvr_common::{
     anyhow::Result,
@@ -13,11 +15,12 @@ use alvr_common::{
 };
 use alvr_overlay_protocol::{
     AtlasLayout, AudioDeviceVolume, CaptureSourceId, OverlayClientPacket, OverlayDecoderConfig,
-    OverlayId, OverlayPointerEvent, OverlayServerPacket, OverlayVideoPacketHeader,
+    OverlayId, OverlayKeyEvent, OverlayPointerEvent, OverlayServerPacket, OverlayVideoPacketHeader,
 };
 use alvr_session::CodecType;
 use std::{
     collections::VecDeque,
+    path::PathBuf,
     sync::Arc,
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -27,7 +30,7 @@ const DEFAULT_OVERLAY_BITRATE_BPS: u32 = 25_000_000;
 const DEFAULT_MAX_FPS: u32 = 60;
 const DEFAULT_MAX_ATLAS_RES: UVec2 = UVec2::new(2560, 1440);
 const SYSTEM_STATUS_INTERVAL: Duration = Duration::from_secs(2);
-const IME_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const HOST_CONFIG_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 pub struct OverlayServerCallbacks {
     pub send_control: Arc<dyn Fn(OverlayServerPacket) + Send + Sync>,
@@ -50,6 +53,7 @@ pub struct OverlayServerRuntime {
 impl OverlayServerRuntime {
     pub fn start(
         codec: CodecType,
+        config_dir: PathBuf,
         callbacks: OverlayServerCallbacks,
         backend_factory: impl FnOnce() -> Result<PlatformBackends> + Send + 'static,
     ) -> Self {
@@ -66,7 +70,9 @@ impl OverlayServerRuntime {
             .name("alvr-overlay-server".into())
             .spawn(move || {
                 match backend_factory() {
-                    Ok(backends) => run_worker(codec, callbacks, backends, worker_queue),
+                    Ok(backends) => {
+                        run_worker(codec, config_dir, callbacks, backends, worker_queue)
+                    }
                     Err(e) => {
                         let msg = format!("Overlay server initialization failed: {e:#}");
                         error!("{msg}");
@@ -116,6 +122,7 @@ pub struct PlatformBackends {
 
 fn run_worker(
     codec: CodecType,
+    config_dir: PathBuf,
     callbacks: OverlayServerCallbacks,
     mut backends: PlatformBackends,
     queue: Arc<(Mutex<SharedCommandQueue>, Condvar)>,
@@ -129,8 +136,16 @@ fn run_worker(
     let mut max_fps = DEFAULT_MAX_FPS;
     let mut max_atlas_res = DEFAULT_MAX_ATLAS_RES;
     let mut last_status_sent = Instant::now() - SYSTEM_STATUS_INTERVAL;
-    let mut last_ime_poll = Instant::now();
+    let mut last_cfg_poll = Instant::now();
+    let mut host_cfg = load_host_config(&config_dir);
+    let mut last_cfg_mtime = host_config_modified_time(&config_dir);
+    let mut voice_ctrl = VoiceSessionController::new();
+    let mut last_voice_status = voice_ctrl.current_status(&config_dir, &host_cfg);
     let epoch = Instant::now();
+
+    // Sync initial host config & voice state to VR client (opt-in voice defaults to Disabled)
+    (callbacks.send_control)(OverlayServerPacket::HostConfig(host_cfg.clone()));
+    (callbacks.send_control)(OverlayServerPacket::VoiceStatus(last_voice_status.clone()));
 
     // Proactively send initial available monitors so client can open immediately.
     match backends.capture.enumerate_sources() {
@@ -261,14 +276,38 @@ fn run_worker(
                         error!("Overlay key injection failed: {e:#}");
                     }
                 }
-                OverlayClientPacket::ImeAction {
-                    select_candidate,
-                    commit,
-                    cancel,
-                } => {
-                    backends
-                        .input
-                        .apply_ime_action(select_candidate, commit, cancel);
+                OverlayClientPacket::UpdateHostConfig(new_cfg) => {
+                    host_cfg = new_cfg;
+                    if let Err(e) = save_host_config(&config_dir, &host_cfg) {
+                        error!("Failed to save overlay host config: {e:#}");
+                    }
+                    last_cfg_mtime = host_config_modified_time(&config_dir);
+                    let vs = voice_ctrl.current_status(&config_dir, &host_cfg);
+                    if vs != last_voice_status {
+                        last_voice_status = vs.clone();
+                        (callbacks.send_control)(OverlayServerPacket::VoiceStatus(vs));
+                    }
+                }
+                OverlayClientPacket::VoiceToggle => {
+                    let send_control = Arc::clone(&callbacks.send_control);
+                    let q_text = Arc::clone(&queue);
+                    voice_ctrl.toggle(
+                        config_dir.clone(),
+                        &host_cfg,
+                        Arc::new(move |status| {
+                            (send_control)(OverlayServerPacket::VoiceStatus(status));
+                        }),
+                        Arc::new(move |text| {
+                            let (lock, cvar) = &*q_text;
+                            let mut q = lock.lock();
+                            if !q.shutdown {
+                                q.commands
+                                    .push_back(OverlayClientPacket::Key(OverlayKeyEvent::Text(text)));
+                                cvar.notify_one();
+                            }
+                        }),
+                    );
+                    last_voice_status = voice_ctrl.current_status(&config_dir, &host_cfg);
                 }
                 OverlayClientPacket::SetMasterVolume { volume, muted } => {
                     if let Err(e) = backends.system.set_master_volume(AudioDeviceVolume {
@@ -300,15 +339,29 @@ fn run_worker(
             (callbacks.send_control)(OverlayServerPacket::Notification(notif));
         }
 
-        if !streaming_active {
-            continue;
+        // Watch for ALVR Dashboard edits to overlay_host_config.json or completed model downloads.
+        if now.saturating_duration_since(last_cfg_poll) >= HOST_CONFIG_POLL_INTERVAL {
+            last_cfg_poll = now;
+            let mtime = host_config_modified_time(&config_dir);
+            if mtime != last_cfg_mtime {
+                last_cfg_mtime = mtime;
+                let updated = load_host_config(&config_dir);
+                if updated != host_cfg {
+                    host_cfg = updated;
+                    (callbacks.send_control)(OverlayServerPacket::HostConfig(host_cfg.clone()));
+                }
+            }
+            if !voice_ctrl.is_busy() {
+                let vs = voice_ctrl.current_status(&config_dir, &host_cfg);
+                if vs != last_voice_status {
+                    last_voice_status = vs.clone();
+                    (callbacks.send_control)(OverlayServerPacket::VoiceStatus(vs));
+                }
+            }
         }
 
-        if now.saturating_duration_since(last_ime_poll) >= IME_POLL_INTERVAL {
-            if let Some(ime_state) = backends.input.poll_ime_state() {
-                (callbacks.send_control)(OverlayServerPacket::ImeState(ime_state));
-            }
-            last_ime_poll = now;
+        if !streaming_active {
+            continue;
         }
 
         let Some(layout) = &active_layout else {

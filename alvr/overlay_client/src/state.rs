@@ -6,19 +6,22 @@ use crate::{
     input_mask::{HandSide, InputMaskState},
     motion::{MotionChannel, MotionSpec, TactilePress, apply_origin_motion},
     storage,
+    ui_canvas::UiCanvas,
     ui_widgets::{
         DominantHand, GLOBAL_SETTINGS_TEX_H, GLOBAL_SETTINGS_TEX_W, GlobalOverlayPrefs,
-        GlobalSettingsAction, GlobalSliderKind, KEYBOARD_TEX_H, KEYBOARD_TEX_W, KeyboardAction,
-        METRICS_TEX_H, METRICS_TEX_W, MetricsAction, NOTIF_TEX_H, NOTIF_TEX_W, NotifPosition,
-        PICKER_TEX_H, PICKER_TEX_W, PanelSliderKind, PanelUiExtras, PickerAction, RightClickMode,
-        SETTINGS_TEX_H, SETTINGS_TEX_W, SettingsAction, SettingsTab, TOOLBAR_TEX_H, TOOLBAR_TEX_W,
-        ToolbarAction, WRIST_MENU_TEX_H, WRIST_MENU_TEX_W, WRIST_TEX_H, WRIST_TEX_W,
-        WristMenuAction, WristWatchAction, build_global_settings_buttons, build_keyboard_buttons,
-        build_metrics_buttons, build_picker_buttons, build_settings_buttons, build_toolbar_buttons,
-        build_wrist_menu_buttons, build_wrist_watch_buttons, hit_test_buttons,
-        render_global_settings, render_keyboard, render_metrics_panel, render_notification,
-        render_panel_settings, render_source_picker, render_toolbar, render_wrist_menu,
-        render_wrist_watch, UiButton,
+        GlobalSettingsAction, GlobalSliderKind, KeyboardAction, KeyboardMode,
+        METRICS_TEX_H, METRICS_TEX_W, MetricsAction, NOTIF_TEX_H, NOTIF_TEX_W, NUMPAD_TEX_H,
+        NUMPAD_TEX_W, NotifPosition, NumpadAction, PICKER_TEX_H, PICKER_TEX_W, PanelSliderKind,
+        PanelUiExtras, PickerAction, RightClickMode, SETTINGS_TEX_H, SETTINGS_TEX_W,
+        SettingsAction, SettingsTab, TOOLBAR_TEX_H, TOOLBAR_TEX_W, ToolbarAction, VoiceStatus,
+        WRIST_MENU_TEX_H, WRIST_MENU_TEX_W, WRIST_TEX_H, WRIST_TEX_W, WristMenuAction,
+        WristWatchAction, build_global_settings_buttons, build_keyboard_buttons,
+        build_metrics_buttons, build_numpad_buttons, build_picker_buttons, build_settings_buttons,
+        build_toolbar_buttons, build_wrist_menu_buttons, build_wrist_watch_buttons,
+        button_pixel_bbox, draw_keyboard_button, draw_numpad_button, hit_test_buttons,
+        keyboard_tex_size, render_global_settings, render_keyboard, render_metrics_panel,
+        render_notification, render_numpad, render_panel_settings, render_source_picker,
+        render_toolbar, render_wrist_menu, render_wrist_watch, UiButton,
     },
 };
 use serde::Serialize;
@@ -28,7 +31,7 @@ use alvr_common::{
 };
 use alvr_overlay_protocol::{
     AtlasLayout, AtlasRect, CaptureSourceId, CaptureSourceInfo, HostNotification, HostSystemStatus,
-    ImeCandidateState, MouseButton, OverlayAnchor, OverlayClientPacket, OverlayId, OverlayKeyEvent,
+    MouseButton, OverlayAnchor, OverlayClientPacket, OverlayId, OverlayKeyEvent,
     OverlayPanelConfig, OverlayPointerEvent, OverlayServerPacket, OverlayShape,
     StreamMetricsSnapshot,
 };
@@ -58,7 +61,9 @@ const SETTINGS_SIZE_M: Vec2 = Vec2::new(0.42, 0.242);
 const WRIST_SIZE_M: Vec2 = Vec2::new(0.112, 0.041);
 const WRIST_MENU_SIZE_M: Vec2 = Vec2::new(0.172, 0.092);
 const PICKER_SIZE_M: Vec2 = Vec2::new(0.42, 0.31);
-const KEYBOARD_SIZE_M: Vec2 = Vec2::new(0.66, 0.262);
+const KEYBOARD_COMPACT_SIZE_M: Vec2 = Vec2::new(0.64, 0.255);
+const KEYBOARD_FULL_SIZE_M: Vec2 = Vec2::new(0.875, 0.255);
+const NUMPAD_SIZE_M: Vec2 = Vec2::new(0.195, 0.247);
 const METRICS_SIZE_M: Vec2 = Vec2::new(0.40, 0.28);
 const GLOBAL_SETTINGS_SIZE_M: Vec2 = Vec2::new(0.42, 0.278);
 const NOTIF_SIZE_M: Vec2 = Vec2::new(0.33, 0.072);
@@ -104,9 +109,27 @@ pub enum UiSurfaceKind {
     WristMenu,
     SourcePicker,
     Keyboard,
+    Numpad,
     Metrics,
     GlobalSettings,
     Notification,
+}
+
+/// Tightly-packed RGBA8 sub-rectangle patch for incremental GPU texture updates.
+#[derive(Clone, Debug)]
+pub struct DirtyRectPatch {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Texture upload payload for a client UI surface.
+#[derive(Clone, Debug)]
+pub enum SurfaceUpload {
+    Full(Vec<u8>),
+    Patches(Vec<DirtyRectPatch>),
 }
 
 /// Resolved client-rendered overlay UI surface ready for OpenXR Quad submission.
@@ -116,8 +139,108 @@ pub struct RenderUiSurface {
     pub size_meters: Vec2,
     pub opacity: f32,
     pub texture_size: UVec2,
-    /// Present only when the surface visuals changed and need re-upload to its swapchain.
-    pub updated_rgba: Option<Vec<u8>>,
+    /// Present only when the surface visuals changed and need full or incremental GPU upload.
+    pub upload: Option<SurfaceUpload>,
+}
+
+/// Cached unhovered base buffer + active display buffer for O(1) incremental hover updates.
+#[derive(Default)]
+struct SurfacePixelCache {
+    tex_size: UVec2,
+    base_sig: u64,
+    last_hovered: Option<usize>,
+    base_pixels: Vec<u8>,
+    working_pixels: Vec<u8>,
+}
+
+impl SurfacePixelCache {
+    fn update<A: Clone>(
+        &mut self,
+        tex_size: UVec2,
+        base_sig: u64,
+        hovered: Option<usize>,
+        buttons: &[UiButton<A>],
+        render_base: impl FnOnce() -> Vec<u8>,
+        draw_button: impl Fn(&mut UiCanvas, &UiButton<A>, bool),
+    ) -> Option<SurfaceUpload> {
+        let needs_full =
+            self.tex_size != tex_size || self.base_sig != base_sig || self.base_pixels.is_empty();
+        if needs_full {
+            let base = render_base();
+            let mut canvas = UiCanvas::from_pixels(tex_size.x, tex_size.y, base.clone());
+            if let Some(idx) = hovered
+                && let Some(btn) = buttons.get(idx)
+            {
+                for rect in btn.sub_rects_uv() {
+                    let (x, y, w, h) = button_pixel_bbox(rect, tex_size.x, tex_size.y, 3);
+                    canvas.fill_rect_replace(x, y, w, h, crate::ui_canvas::Rgba::PANEL_BG);
+                }
+                draw_button(&mut canvas, btn, true);
+            }
+            let full = canvas.pixels.clone();
+            self.tex_size = tex_size;
+            self.base_sig = base_sig;
+            self.last_hovered = hovered;
+            self.base_pixels = base;
+            self.working_pixels = canvas.pixels;
+            return Some(SurfaceUpload::Full(full));
+        }
+
+        if self.last_hovered == hovered {
+            return None;
+        }
+
+        let prev = self.last_hovered;
+        self.last_hovered = hovered;
+
+        let working = std::mem::take(&mut self.working_pixels);
+        let mut canvas = UiCanvas::from_pixels(tex_size.x, tex_size.y, working);
+        let mut patches = Vec::with_capacity(4);
+
+        if let Some(old_idx) = prev
+            && let Some(btn) = buttons.get(old_idx)
+        {
+            for rect in btn.sub_rects_uv() {
+                let (x, y, w, h) = button_pixel_bbox(rect, tex_size.x, tex_size.y, 3);
+                canvas.copy_rect_from(&self.base_pixels, x, y, w, h);
+                if w > 0 && h > 0 {
+                    patches.push(DirtyRectPatch {
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                        rgba: canvas.extract_rect(x, y, w, h),
+                    });
+                }
+            }
+        }
+
+        if let Some(new_idx) = hovered
+            && let Some(btn) = buttons.get(new_idx)
+        {
+            let rects = btn.sub_rects_uv();
+            for &rect in &rects {
+                let (x, y, w, h) = button_pixel_bbox(rect, tex_size.x, tex_size.y, 3);
+                canvas.fill_rect_replace(x, y, w, h, crate::ui_canvas::Rgba::PANEL_BG);
+            }
+            draw_button(&mut canvas, btn, true);
+            for rect in rects {
+                let (x, y, w, h) = button_pixel_bbox(rect, tex_size.x, tex_size.y, 3);
+                if w > 0 && h > 0 {
+                    patches.push(DirtyRectPatch {
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                        rgba: canvas.extract_rect(x, y, w, h),
+                    });
+                }
+            }
+        }
+
+        self.working_pixels = canvas.pixels;
+        (!patches.is_empty()).then_some(SurfaceUpload::Patches(patches))
+    }
 }
 
 /// Button metadata exposed for automated UI testing.
@@ -144,6 +267,7 @@ pub struct LaserVisual {
 enum GrabTarget {
     Panel(OverlayId),
     Keyboard,
+    Numpad,
     SourcePicker,
     Metrics,
     GlobalSettings,
@@ -192,7 +316,7 @@ pub struct OverlayManager {
     available_sources: Vec<CaptureSourceInfo>,
     system_status: HostSystemStatus,
     hmd_battery_percent: Option<u8>,
-    ime_state: ImeCandidateState,
+    voice_status: VoiceStatus,
     notifications: VecDeque<(HostNotification, Instant)>,
 
     // Live ALVR telemetry & rolling sparkline history
@@ -222,10 +346,21 @@ pub struct OverlayManager {
     keyboard_open: bool,
     keyboard_pose: Pose,
     keyboard_move_locked: bool,
+    numpad_open: bool,
+    numpad_pose: Pose,
+    numpad_move_locked: bool,
     kb_shift: bool,
     kb_ctrl: bool,
     kb_alt: bool,
     last_sent_volume: f32,
+
+    // Cached button layouts + O(1) incremental hover pixel caches (zero alloc on 216Hz raycast)
+    cached_kb_sig: u64,
+    cached_kb_buttons: Vec<UiButton<KeyboardAction>>,
+    kb_pixel_cache: SurfacePixelCache,
+    cached_np_sig: u64,
+    cached_np_buttons: Vec<UiButton<NumpadAction>>,
+    np_pixel_cache: SurfacePixelCache,
 
     // Interruptible GPU-composited motion channels & cached exit poses
     ui_motion: HashMap<UiSurfaceKind, MotionChannel>,
@@ -239,7 +374,6 @@ pub struct OverlayManager {
     last_wrist_sig: u64,
     last_wrist_menu_sig: u64,
     last_picker_sig: u64,
-    last_keyboard_sig: u64,
     last_metrics_sig: u64,
     last_global_settings_sig: u64,
     last_notif_id: Option<u64>,
@@ -290,6 +424,7 @@ impl OverlayManager {
         ui_motion.insert(UiSurfaceKind::WristMenu, MotionChannel::new(MotionSpec::POPOVER));
         ui_motion.insert(UiSurfaceKind::SourcePicker, MotionChannel::new(MotionSpec::POPOVER));
         ui_motion.insert(UiSurfaceKind::Keyboard, MotionChannel::new(MotionSpec::KEYBOARD));
+        ui_motion.insert(UiSurfaceKind::Numpad, MotionChannel::new(MotionSpec::KEYBOARD));
         ui_motion.insert(UiSurfaceKind::Metrics, MotionChannel::new(MotionSpec::POPOVER));
         ui_motion.insert(UiSurfaceKind::GlobalSettings, MotionChannel::new(MotionSpec::POPOVER));
         ui_motion.insert(UiSurfaceKind::Notification, MotionChannel::new(MotionSpec::TOAST));
@@ -311,7 +446,7 @@ impl OverlayManager {
             available_sources: Vec::new(),
             system_status: HostSystemStatus::default(),
             hmd_battery_percent: None,
-            ime_state: ImeCandidateState::default(),
+            voice_status: VoiceStatus::Disabled,
             notifications: VecDeque::new(),
             latest_metrics: StreamMetricsSnapshot::default(),
             latency_history: VecDeque::with_capacity(METRICS_HISTORY_LEN),
@@ -335,10 +470,19 @@ impl OverlayManager {
             keyboard_open: false,
             keyboard_pose: Pose::IDENTITY,
             keyboard_move_locked: false,
+            numpad_open: false,
+            numpad_pose: Pose::IDENTITY,
+            numpad_move_locked: false,
             kb_shift: false,
             kb_ctrl: false,
             kb_alt: false,
             last_sent_volume: -1.0,
+            cached_kb_sig: 0,
+            cached_kb_buttons: Vec::new(),
+            kb_pixel_cache: SurfacePixelCache::default(),
+            cached_np_sig: 0,
+            cached_np_buttons: Vec::new(),
+            np_pixel_cache: SurfacePixelCache::default(),
             ui_motion,
             last_ui_poses: HashMap::new(),
             reticle_press: [TactilePress::new(); 2],
@@ -348,7 +492,6 @@ impl OverlayManager {
             last_wrist_sig: 0,
             last_wrist_menu_sig: 0,
             last_picker_sig: 0,
-            last_keyboard_sig: 0,
             last_metrics_sig: 0,
             last_global_settings_sig: 0,
             last_notif_id: None,
@@ -419,7 +562,83 @@ impl OverlayManager {
     }
 
     fn keyboard_size_m(&self) -> Vec2 {
-        KEYBOARD_SIZE_M * self.prefs.keyboard_scale.clamp(0.75, 1.3)
+        let base = match self.prefs.keyboard_mode {
+            KeyboardMode::Compact => KEYBOARD_COMPACT_SIZE_M,
+            KeyboardMode::FullSize => KEYBOARD_FULL_SIZE_M,
+        };
+        base * self.prefs.keyboard_scale.clamp(0.75, 1.3)
+    }
+
+    fn numpad_size_m(&self) -> Vec2 {
+        NUMPAD_SIZE_M * self.prefs.keyboard_scale.clamp(0.75, 1.3)
+    }
+
+    fn voice_status_hash(&self) -> u64 {
+        match &self.voice_status {
+            VoiceStatus::Disabled => 1,
+            VoiceStatus::NeedsModel => 2,
+            VoiceStatus::Downloading { model, progress } => hash_values(&[
+                3,
+                *model as u64,
+                ((*progress * 100.0).round() as i64) as u64,
+            ]),
+            VoiceStatus::Idle { model } => hash_values(&[4, *model as u64]),
+            VoiceStatus::Listening => 5,
+            VoiceStatus::Transcribing => 6,
+            VoiceStatus::Error(msg) => hash_values(&[7, hash_str(msg)]),
+        }
+    }
+
+    fn keyboard_base_sig(&self) -> u64 {
+        hash_values(&[
+            self.prefs.keyboard_mode as u64,
+            self.prefs.keyboard_layout as u64,
+            self.kb_shift as u64,
+            self.kb_ctrl as u64,
+            self.kb_alt as u64,
+            self.keyboard_move_locked as u64,
+            self.numpad_open as u64,
+            self.voice_status_hash(),
+        ])
+    }
+
+    fn ensure_keyboard_buttons(&mut self) -> u64 {
+        let sig = self.keyboard_base_sig();
+        if sig != self.cached_kb_sig || self.cached_kb_buttons.is_empty() {
+            self.cached_kb_sig = sig;
+            self.cached_kb_buttons = build_keyboard_buttons(
+                self.prefs.keyboard_mode,
+                self.prefs.keyboard_layout,
+                self.kb_shift,
+                self.kb_ctrl,
+                self.kb_alt,
+                self.keyboard_move_locked,
+                self.numpad_open,
+                &self.voice_status,
+            );
+        }
+        sig
+    }
+
+    fn numpad_base_sig(&self) -> u64 {
+        hash_values(&[0x4E50, self.numpad_move_locked as u64])
+    }
+
+    fn ensure_numpad_buttons(&mut self) -> u64 {
+        let sig = self.numpad_base_sig();
+        if sig != self.cached_np_sig || self.cached_np_buttons.is_empty() {
+            self.cached_np_sig = sig;
+            self.cached_np_buttons = build_numpad_buttons(self.numpad_move_locked);
+        }
+        sig
+    }
+
+    fn sync_prefs_to_host(&mut self) {
+        if let Some(dir) = &self.storage_dir {
+            storage::save_prefs(dir, &self.prefs);
+        }
+        self.pending_packets
+            .push(OverlayClientPacket::UpdateHostConfig(self.prefs.clone()));
     }
 
     fn notif_size_m(&self) -> Vec2 {
@@ -536,11 +755,21 @@ impl OverlayManager {
             OverlayServerPacket::AtlasLayout(layout) => {
                 self.atlas_layout = Some(layout);
             }
-            OverlayServerPacket::ImeState(ime) => {
-                self.ime_state = ime;
-            }
             OverlayServerPacket::SystemStatus(status) => {
                 self.system_status = status;
+            }
+            OverlayServerPacket::HostConfig(cfg) => {
+                let fps_changed = self.prefs.max_fps != cfg.max_fps;
+                self.prefs = cfg;
+                if let Some(dir) = &self.storage_dir {
+                    storage::save_prefs(dir, &self.prefs);
+                }
+                if fps_changed && self.streaming_active {
+                    self.sync_active_tiles();
+                }
+            }
+            OverlayServerPacket::VoiceStatus(status) => {
+                self.voice_status = status;
             }
             OverlayServerPacket::StreamMetrics(snap) => {
                 self.latest_metrics = snap;
@@ -602,6 +831,7 @@ impl OverlayManager {
             self.picker_mode = None;
             if self.prefs.keyboard_auto_hide {
                 self.keyboard_open = false;
+                self.numpad_open = false;
             }
             self.global_settings_open = false;
             if !self.metrics_pinned {
@@ -940,6 +1170,14 @@ impl OverlayManager {
                             position: new_pos,
                         };
                     }
+                    GrabTarget::Numpad => {
+                        let new_pos = ray.origin + ray.dir * grab.distance + grab.offset_in_world;
+                        let leveled_ori = face_viewer_horizon_level(new_pos, head_pose.position);
+                        self.numpad_pose = Pose {
+                            orientation: (leveled_ori * Quat::from_rotation_x(-0.28)).normalize(),
+                            position: new_pos,
+                        };
+                    }
                     GrabTarget::SourcePicker => {
                         let new_pos = ray.origin + ray.dir * grab.distance + grab.offset_in_world;
                         self.picker_pose = Pose {
@@ -972,6 +1210,7 @@ impl OverlayManager {
         let watch_size = self.watch_size_m();
         let wmenu_size = self.wrist_menu_size_m();
         let kb_size = self.keyboard_size_m();
+        let np_size = self.numpad_size_m();
         let wrist_pose = self
             .wrist_watch_wanted(now)
             .then(|| self.wrist_watch_pose(head_pose, left_wrist, right_wrist))
@@ -1079,6 +1318,11 @@ impl OverlayManager {
             {
                 consider(RayTarget::Ui(UiSurfaceKind::Keyboard, hit));
             }
+            if self.numpad_open
+                && let Some(hit) = intersect_ray_quad(ray, self.numpad_pose, np_size)
+            {
+                consider(RayTarget::Ui(UiSurfaceKind::Numpad, hit));
+            }
             if metrics_shown
                 && let Some(hit) = intersect_ray_quad(ray, self.metrics_pose, METRICS_SIZE_M)
             {
@@ -1140,7 +1384,10 @@ impl OverlayManager {
                     if hand.grab_held && self.grab.is_none() {
                         let new_grab = match kind {
                             UiSurfaceKind::Keyboard if !self.keyboard_move_locked => {
-                                Some((GrabTarget::Keyboard, self.keyboard_pose.position, KEYBOARD_SIZE_M.x))
+                                Some((GrabTarget::Keyboard, self.keyboard_pose.position, kb_size.x))
+                            }
+                            UiSurfaceKind::Numpad if !self.numpad_move_locked => {
+                                Some((GrabTarget::Numpad, self.numpad_pose.position, np_size.x))
                             }
                             UiSurfaceKind::SourcePicker
                                 if self.picker_mode == Some(PickerMode::AddNewPanel) =>
@@ -1419,16 +1666,18 @@ impl OverlayManager {
                 Some(idx)
             }
             UiSurfaceKind::Keyboard => {
-                let buttons = build_keyboard_buttons(
-                    self.kb_shift,
-                    self.kb_ctrl,
-                    self.kb_alt,
-                    self.keyboard_move_locked,
-                    &self.ime_state,
-                );
-                let (idx, action) = hit_test_buttons(&buttons, uv)?;
+                self.ensure_keyboard_buttons();
+                let (idx, action) = hit_test_buttons(&self.cached_kb_buttons, uv)?;
                 if clicked {
-                    self.execute_keyboard_action(action);
+                    self.execute_keyboard_action(action, head_pose);
+                }
+                Some(idx)
+            }
+            UiSurfaceKind::Numpad => {
+                self.ensure_numpad_buttons();
+                let (idx, action) = hit_test_buttons(&self.cached_np_buttons, uv)?;
+                if clicked {
+                    self.execute_numpad_action(action);
                 }
                 Some(idx)
             }
@@ -1445,7 +1694,7 @@ impl OverlayManager {
             }
             UiSurfaceKind::GlobalSettings => {
                 let buttons =
-                    build_global_settings_buttons(self.global_settings_tab, self.prefs);
+                    build_global_settings_buttons(self.global_settings_tab, &self.prefs);
                 let (idx, action) = hit_test_buttons(&buttons, uv)?;
                 match action {
                     GlobalSettingsAction::DragSlider(kind) => {
@@ -1539,16 +1788,20 @@ impl OverlayManager {
                 collect(&build_picker_buttons(&self.available_sources, self.picker_page))
             }
             UiSurfaceKind::Keyboard => collect(&build_keyboard_buttons(
+                self.prefs.keyboard_mode,
+                self.prefs.keyboard_layout,
                 self.kb_shift,
                 self.kb_ctrl,
                 self.kb_alt,
                 self.keyboard_move_locked,
-                &self.ime_state,
+                self.numpad_open,
+                &self.voice_status,
             )),
+            UiSurfaceKind::Numpad => collect(&build_numpad_buttons(self.numpad_move_locked)),
             UiSurfaceKind::Metrics => collect(&build_metrics_buttons(self.metrics_pinned)),
             UiSurfaceKind::GlobalSettings => collect(&build_global_settings_buttons(
                 self.global_settings_tab,
-                self.prefs,
+                &self.prefs,
             )),
             UiSurfaceKind::Notification => vec![],
         }
@@ -1780,8 +2033,18 @@ impl OverlayManager {
                     self.sync_active_tiles();
                 }
             }
+            GlobalSettingsAction::SetKeyboardMode(mode) => {
+                self.prefs.keyboard_mode = mode;
+                if mode == KeyboardMode::FullSize {
+                    self.numpad_open = false;
+                }
+            }
+            GlobalSettingsAction::SetKeyboardLayout(layout) => {
+                self.prefs.keyboard_layout = layout;
+            }
             GlobalSettingsAction::SetKeyboardAutoHide(v) => self.prefs.keyboard_auto_hide = v,
             GlobalSettingsAction::ToggleKeyboardNow => self.toggle_keyboard(head_pose),
+            GlobalSettingsAction::ToggleNumpadNow => self.toggle_numpad(head_pose),
             GlobalSettingsAction::SetNotificationsEnabled(e) => {
                 self.prefs.notifications_enabled = e;
             }
@@ -1806,9 +2069,7 @@ impl OverlayManager {
             GlobalSettingsAction::Close => self.global_settings_open = false,
             GlobalSettingsAction::DragSlider(_) => {}
         }
-        if let Some(dir) = &self.storage_dir {
-            storage::save_prefs(dir, &self.prefs);
-        }
+        self.sync_prefs_to_host();
     }
 
     fn execute_picker_action(&mut self, action: PickerAction, head_pose: Pose) {
@@ -1867,7 +2128,7 @@ impl OverlayManager {
         }
     }
 
-    fn execute_keyboard_action(&mut self, action: KeyboardAction) {
+    fn execute_keyboard_action(&mut self, action: KeyboardAction, head_pose: Pose) {
         match action {
             KeyboardAction::VirtualKey(vk) => {
                 if self.kb_ctrl {
@@ -1959,38 +2220,54 @@ impl OverlayManager {
             KeyboardAction::ToggleShift => self.kb_shift = !self.kb_shift,
             KeyboardAction::ToggleCtrl => self.kb_ctrl = !self.kb_ctrl,
             KeyboardAction::ToggleAlt => self.kb_alt = !self.kb_alt,
+            KeyboardAction::ToggleNumpad => self.toggle_numpad(head_pose),
+            KeyboardAction::ToggleVoice => {
+                self.pending_packets.push(OverlayClientPacket::VoiceToggle);
+            }
             KeyboardAction::ToggleMoveLock => self.keyboard_move_locked = !self.keyboard_move_locked,
-            KeyboardAction::ToggleIme => {
-                for (vk, pressed) in [(0x12, true), (0xC0, true), (0xC0, false), (0x12, false)] {
-                    self.pending_packets
-                        .push(OverlayClientPacket::Key(OverlayKeyEvent::VirtualKey {
-                            vk,
-                            pressed,
-                        }));
-                }
-            }
-            KeyboardAction::SelectImeCandidate(idx) => {
-                self.pending_packets.push(OverlayClientPacket::ImeAction {
-                    select_candidate: Some(idx),
-                    commit: true,
-                    cancel: false,
-                });
-            }
-            KeyboardAction::CommitIme => {
-                self.pending_packets.push(OverlayClientPacket::ImeAction {
-                    select_candidate: None,
-                    commit: true,
-                    cancel: false,
-                });
-            }
-            KeyboardAction::CancelIme => {
-                self.pending_packets.push(OverlayClientPacket::ImeAction {
-                    select_candidate: None,
-                    commit: false,
-                    cancel: true,
-                });
-            }
             KeyboardAction::Close => self.keyboard_open = false,
+        }
+    }
+
+    fn execute_numpad_action(&mut self, action: NumpadAction) {
+        match action {
+            NumpadAction::VirtualKey(vk) => {
+                self.pending_packets
+                    .push(OverlayClientPacket::Key(OverlayKeyEvent::VirtualKey {
+                        vk,
+                        pressed: true,
+                    }));
+                self.pending_packets
+                    .push(OverlayClientPacket::Key(OverlayKeyEvent::VirtualKey {
+                        vk,
+                        pressed: false,
+                    }));
+            }
+            NumpadAction::ToggleMoveLock => self.numpad_move_locked = !self.numpad_move_locked,
+            NumpadAction::Close => self.numpad_open = false,
+        }
+    }
+
+    fn toggle_numpad(&mut self, head_pose: Pose) {
+        self.numpad_open = !self.numpad_open;
+        if self.numpad_open {
+            if self.keyboard_open {
+                let kb_sz = self.keyboard_size_m();
+                let np_sz = self.numpad_size_m();
+                let right_offset = self.keyboard_pose.orientation
+                    * Vec3::new(kb_sz.x * 0.5 + np_sz.x * 0.5 + 0.022, 0.0, 0.0);
+                self.numpad_pose = Pose {
+                    orientation: self.keyboard_pose.orientation,
+                    position: self.keyboard_pose.position + right_offset,
+                };
+            } else {
+                let mut base = spawn_pose_in_front_of_head(head_pose, 0.78);
+                base.position += base.orientation * Vec3::new(0.28, -0.22, 0.0);
+                base.orientation = (face_viewer_horizon_level(base.position, head_pose.position)
+                    * Quat::from_rotation_x(-0.28))
+                .normalize();
+                self.numpad_pose = base;
+            }
         }
     }
 
@@ -2141,7 +2418,7 @@ impl OverlayManager {
                 size_meters: size,
                 opacity,
                 texture_size: UVec2::new(TOOLBAR_TEX_W, TOOLBAR_TEX_H),
-                updated_rgba,
+                upload: updated_rgba.map(SurfaceUpload::Full),
             });
         }
 
@@ -2195,7 +2472,7 @@ impl OverlayManager {
                 size_meters: size,
                 opacity,
                 texture_size: UVec2::new(SETTINGS_TEX_W, SETTINGS_TEX_H),
-                updated_rgba,
+                upload: updated_rgba.map(SurfaceUpload::Full),
             });
         }
 
@@ -2203,6 +2480,7 @@ impl OverlayManager {
         let watch_size = self.watch_size_m();
         let wmenu_size = self.wrist_menu_size_m();
         let kb_size = self.keyboard_size_m();
+        let np_size = self.numpad_size_m();
         let notif_size = self.notif_size_m();
         let watch_pose_live = self.wrist_watch_pose(head_pose, left_wrist, right_wrist);
         if let Some(p) = watch_pose_live {
@@ -2251,7 +2529,7 @@ impl OverlayManager {
                 size_meters: size,
                 opacity,
                 texture_size: UVec2::new(WRIST_TEX_W, WRIST_TEX_H),
-                updated_rgba,
+                upload: updated_rgba.map(SurfaceUpload::Full),
             });
         }
 
@@ -2298,7 +2576,7 @@ impl OverlayManager {
                 size_meters: size,
                 opacity,
                 texture_size: UVec2::new(WRIST_MENU_TEX_W, WRIST_MENU_TEX_H),
-                updated_rgba,
+                upload: updated_rgba.map(SurfaceUpload::Full),
             });
         }
 
@@ -2343,11 +2621,12 @@ impl OverlayManager {
                 size_meters: size,
                 opacity,
                 texture_size: UVec2::new(PICKER_TEX_W, PICKER_TEX_H),
-                updated_rgba,
+                upload: updated_rgba.map(SurfaceUpload::Full),
             });
         }
 
-        // 6. Full-Layout Virtual Keyboard
+        // 6. Optical Slate Virtual Keyboard (Compact 75% / Full 100%, ANSI / JIS)
+        // Uses cached unhovered base pixels + O(1) dirty-rect hover patches!
         if self.keyboard_open {
             self.last_ui_poses
                 .insert(UiSurfaceKind::Keyboard, self.keyboard_pose);
@@ -2359,30 +2638,17 @@ impl OverlayManager {
             && let Some(&base_pose) = self.last_ui_poses.get(&UiSurfaceKind::Keyboard)
         {
             let hovered = hover_for(UiSurfaceKind::Keyboard);
-            let sig = hash_values(&[
-                self.kb_shift as u64,
-                self.kb_ctrl as u64,
-                self.kb_alt as u64,
-                self.keyboard_move_locked as u64,
-                self.ime_state.is_open as u64,
-                self.ime_state.selected_index as u64,
-                hash_str(&self.ime_state.composition),
-                self.ime_state.candidates.len() as u64,
-                hovered.map_or(999, |i| i as u64),
-            ]);
-            let updated_rgba = if sig != self.last_keyboard_sig {
-                self.last_keyboard_sig = sig;
-                let buttons = build_keyboard_buttons(
-                    self.kb_shift,
-                    self.kb_ctrl,
-                    self.kb_alt,
-                    self.keyboard_move_locked,
-                    &self.ime_state,
-                );
-                Some(render_keyboard(&self.ime_state, &buttons, hovered))
-            } else {
-                None
-            };
+            let mode = self.prefs.keyboard_mode;
+            let tex_size = keyboard_tex_size(mode);
+            let base_sig = self.ensure_keyboard_buttons();
+            let upload = self.kb_pixel_cache.update(
+                tex_size,
+                base_sig,
+                hovered,
+                &self.cached_kb_buttons,
+                || render_keyboard(mode, &self.cached_kb_buttons, None),
+                draw_keyboard_button,
+            );
             let (pose, size, opacity) =
                 apply_origin_motion(base_pose, kb_size, 1.0, p_kb, spec_kb);
             surfaces.push(RenderUiSurface {
@@ -2390,8 +2656,42 @@ impl OverlayManager {
                 pose,
                 size_meters: size,
                 opacity,
-                texture_size: UVec2::new(KEYBOARD_TEX_W, KEYBOARD_TEX_H),
-                updated_rgba,
+                texture_size: tex_size,
+                upload,
+            });
+        }
+
+        // 6b. Standalone Floating Numpad Overlay (O(1) dirty-rect hover patches)
+        if self.numpad_open {
+            self.last_ui_poses
+                .insert(UiSurfaceKind::Numpad, self.numpad_pose);
+        }
+        let (p_np, vis_np, spec_np) =
+            self.tick_ui_motion(UiSurfaceKind::Numpad, now, self.numpad_open);
+        if vis_np
+            && p_np > 0.005
+            && let Some(&base_pose) = self.last_ui_poses.get(&UiSurfaceKind::Numpad)
+        {
+            let hovered = hover_for(UiSurfaceKind::Numpad);
+            let tex_size = UVec2::new(NUMPAD_TEX_W, NUMPAD_TEX_H);
+            let base_sig = self.ensure_numpad_buttons();
+            let upload = self.np_pixel_cache.update(
+                tex_size,
+                base_sig,
+                hovered,
+                &self.cached_np_buttons,
+                || render_numpad(&self.cached_np_buttons, None),
+                draw_numpad_button,
+            );
+            let (pose, size, opacity) =
+                apply_origin_motion(base_pose, np_size, 1.0, p_np, spec_np);
+            surfaces.push(RenderUiSurface {
+                kind: UiSurfaceKind::Numpad,
+                pose,
+                size_meters: size,
+                opacity,
+                texture_size: tex_size,
+                upload,
             });
         }
 
@@ -2450,7 +2750,7 @@ impl OverlayManager {
                 size_meters: size,
                 opacity,
                 texture_size: UVec2::new(METRICS_TEX_W, METRICS_TEX_H),
-                updated_rgba,
+                upload: updated_rgba.map(SurfaceUpload::Full),
             });
         }
 
@@ -2478,6 +2778,8 @@ impl OverlayManager {
                 self.prefs.default_curved as u64,
                 (self.prefs.default_width_m * 100.0) as u64,
                 self.prefs.max_fps as u64,
+                self.prefs.keyboard_mode as u64,
+                self.prefs.keyboard_layout as u64,
                 (self.prefs.keyboard_scale * 100.0) as u64,
                 self.prefs.keyboard_auto_hide as u64,
                 self.prefs.notifications_enabled as u64,
@@ -2489,7 +2791,7 @@ impl OverlayManager {
             let updated_rgba = if sig != self.last_global_settings_sig {
                 self.last_global_settings_sig = sig;
                 let buttons =
-                    build_global_settings_buttons(self.global_settings_tab, self.prefs);
+                    build_global_settings_buttons(self.global_settings_tab, &self.prefs);
                 Some(render_global_settings(
                     self.global_settings_tab,
                     &buttons,
@@ -2506,7 +2808,7 @@ impl OverlayManager {
                 size_meters: size,
                 opacity,
                 texture_size: UVec2::new(GLOBAL_SETTINGS_TEX_W, GLOBAL_SETTINGS_TEX_H),
-                updated_rgba,
+                upload: updated_rgba.map(SurfaceUpload::Full),
             });
         }
 
@@ -2547,7 +2849,7 @@ impl OverlayManager {
                 size_meters: size,
                 opacity,
                 texture_size: UVec2::new(NOTIF_TEX_W, NOTIF_TEX_H),
-                updated_rgba,
+                upload: updated_rgba.map(SurfaceUpload::Full),
             });
         }
 
@@ -2596,6 +2898,7 @@ fn hash_str(s: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui_widgets::KeyboardLayout;
     use alvr_overlay_protocol::{AtlasTileLayout, CaptureSourceId};
 
     #[test]
@@ -2860,5 +3163,107 @@ mod tests {
             !mgr.wrist_watch_wanted(t_away),
             "watch must hide promptly once user looks away"
         );
+    }
+
+    #[test]
+    fn keyboard_hover_uses_incremental_dirty_rect_patches_matching_full_render() {
+        let mode = KeyboardMode::Compact;
+        let tex = keyboard_tex_size(mode);
+        let btns = build_keyboard_buttons(
+            mode,
+            KeyboardLayout::Ansi,
+            false,
+            false,
+            false,
+            false,
+            false,
+            &VoiceStatus::Disabled,
+        );
+        let mut cache = SurfacePixelCache::default();
+
+        // 1. Initial render emits Full
+        let first = cache.update(
+            tex,
+            42,
+            Some(10),
+            &btns,
+            || render_keyboard(mode, &btns, None),
+            draw_keyboard_button,
+        );
+        assert!(matches!(first, Some(SurfaceUpload::Full(_))));
+
+        // 2. Identical hover emits None (zero CPU/GPU work)
+        let same = cache.update(
+            tex,
+            42,
+            Some(10),
+            &btns,
+            || render_keyboard(mode, &btns, None),
+            draw_keyboard_button,
+        );
+        assert!(same.is_none());
+
+        // 3. Moving hover from key 10 -> key 25 emits tiny Patches (< 5% of full texture)
+        let moved = cache.update(
+            tex,
+            42,
+            Some(25),
+            &btns,
+            || render_keyboard(mode, &btns, None),
+            draw_keyboard_button,
+        );
+        let Some(SurfaceUpload::Patches(patches)) = moved else {
+            panic!("expected incremental Patches on hover change");
+        };
+        assert_eq!(patches.len(), 2);
+        let patch_bytes: usize = patches.iter().map(|p| p.rgba.len()).sum();
+        let full_bytes = (tex.x * tex.y * 4) as usize;
+        assert!(
+            patch_bytes * 20 < full_bytes,
+            "patch upload ({patch_bytes} B) should be <5% of full ({full_bytes} B)"
+        );
+
+        // 4. Cached working pixels must match a fresh full render with hover=Some(25)
+        let reference = render_keyboard(mode, &btns, Some(25));
+        assert_eq!(cache.working_pixels, reference);
+
+        // 5. JIS single L-shaped Enter key hover & unhover must preserve neighboring `]` key pixels!
+        let jis_btns = build_keyboard_buttons(
+            KeyboardMode::Compact,
+            KeyboardLayout::Jis,
+            false,
+            false,
+            false,
+            false,
+            false,
+            &VoiceStatus::Disabled,
+        );
+        let enter_indices: Vec<usize> = jis_btns
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.action == KeyboardAction::VirtualKey(0x0D))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(enter_indices.len(), 1, "JIS keyboard must have exactly ONE L-shaped Enter key");
+        let enter_idx = enter_indices[0];
+        let mut jis_cache = SurfacePixelCache::default();
+        jis_cache.update(
+            tex,
+            99,
+            None,
+            &jis_btns,
+            || render_keyboard(KeyboardMode::Compact, &jis_btns, None),
+            draw_keyboard_button,
+        );
+        jis_cache.update(
+            tex,
+            99,
+            Some(enter_idx),
+            &jis_btns,
+            || render_keyboard(KeyboardMode::Compact, &jis_btns, None),
+            draw_keyboard_button,
+        );
+        let jis_ref = render_keyboard(KeyboardMode::Compact, &jis_btns, Some(enter_idx));
+        assert_eq!(jis_cache.working_pixels, jis_ref);
     }
 }

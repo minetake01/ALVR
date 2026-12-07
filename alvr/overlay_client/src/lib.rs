@@ -14,6 +14,6 @@ pub use geometry::{
 };
 pub use input_mask::{HandSide, InputMaskState};
 pub use state::{
-    HandOverlayInput, LaserVisual, OverlayManager, RenderOverlayPanel, RenderUiSurface,
-    UiButtonInfo, UiSurfaceKind,
+    DirtyRectPatch, HandOverlayInput, LaserVisual, OverlayManager, RenderOverlayPanel,
+    RenderUiSurface, SurfaceUpload, UiButtonInfo, UiSurfaceKind,
 };

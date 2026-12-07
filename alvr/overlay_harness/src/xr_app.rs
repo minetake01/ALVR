@@ -13,7 +13,8 @@ use alvr_common::{
     info,
 };
 use alvr_overlay_client::{
-    HandOverlayInput, UiSurfaceKind, cylinder_central_angle, cylinder_layer_pose, laser,
+    HandOverlayInput, SurfaceUpload, UiSurfaceKind, cylinder_central_angle, cylinder_layer_pose,
+    laser,
 };
 use alvr_overlay_protocol::OverlayShape;
 use openxr as xr;
@@ -63,6 +64,7 @@ struct TextureSwapchain {
     swapchain: xr::Swapchain<xr::D3D11>,
     images: Vec<ID3D11Texture2D>,
     size: UVec2,
+    shadow_rgba: Vec<u8>,
     uploaded: bool,
 }
 
@@ -93,8 +95,32 @@ impl TextureSwapchain {
             swapchain,
             images,
             size,
+            shadow_rgba: vec![0u8; (size.x * size.y * 4) as usize],
             uploaded: false,
         })
+    }
+
+    fn upload_surface(&mut self, gpu: &Gpu, upload: &SurfaceUpload) -> Result<()> {
+        match upload {
+            SurfaceUpload::Full(rgba) => {
+                self.shadow_rgba.copy_from_slice(rgba);
+            }
+            SurfaceUpload::Patches(patches) => {
+                let dst_stride = (self.size.x * 4) as usize;
+                for p in patches {
+                    let src_stride = (p.width * 4) as usize;
+                    let col_off = (p.x * 4) as usize;
+                    for row in 0..p.height as usize {
+                        let dst_off = (p.y as usize + row) * dst_stride + col_off;
+                        let src_off = row * src_stride;
+                        self.shadow_rgba[dst_off..dst_off + src_stride]
+                            .copy_from_slice(&p.rgba[src_off..src_off + src_stride]);
+                    }
+                }
+            }
+        }
+        let rgba = self.shadow_rgba.clone();
+        self.upload(gpu, &rgba)
     }
 
     fn upload(&mut self, gpu: &Gpu, rgba: &[u8]) -> Result<()> {
@@ -490,14 +516,19 @@ pub fn run(options: Options, quit: Arc<AtomicBool>) -> Result<()> {
             atlas.as_mut().unwrap().upload(&gpu, &canvas.pixels)?;
         }
         for surface in &surfaces {
-            if let Some(rgba) = &surface.updated_rgba {
-                let slot = match ui_slots.entry(surface.kind) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(e) => e.insert(
+            if let Some(upload) = &surface.upload {
+                let needs_recreate = ui_slots
+                    .get(&surface.kind)
+                    .is_none_or(|s| s.size != surface.texture_size);
+                if needs_recreate {
+                    ui_slots.insert(
+                        surface.kind,
                         TextureSwapchain::new(&session, format, surface.texture_size)?,
-                    ),
-                };
-                slot.upload(&gpu, rgba)?;
+                    );
+                }
+                if let Some(slot) = ui_slots.get_mut(&surface.kind) {
+                    slot.upload_surface(&gpu, upload)?;
+                }
             }
         }
         let lasers = h.manager.active_lasers();

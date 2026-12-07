@@ -50,6 +50,8 @@ enum Tab {
     Statistics,
     Settings,
     #[cfg(not(target_arch = "wasm32"))]
+    Overlay,
+    #[cfg(not(target_arch = "wasm32"))]
     Installation,
     Logs,
     Debug,
@@ -66,6 +68,8 @@ pub struct Dashboard {
     connections_tab: DevicesTab,
     statistics_tab: StatisticsTab,
     settings_tab: SettingsTab,
+    #[cfg(not(target_arch = "wasm32"))]
+    overlay_tab: components::OverlayTab,
     #[cfg(not(target_arch = "wasm32"))]
     installation_tab: components::InstallationTab,
     logs_tab: LogsTab,
@@ -93,6 +97,8 @@ impl Dashboard {
                 (Tab::Statistics, "📈  Statistics"),
                 (Tab::Settings, "🔧  Settings"),
                 #[cfg(not(target_arch = "wasm32"))]
+                (Tab::Overlay, "🖥  Overlay"),
+                #[cfg(not(target_arch = "wasm32"))]
                 (Tab::Installation, "💾  Installation"),
                 (Tab::Logs, "📝  Logs"),
                 (Tab::Debug, "🐞  Debug"),
@@ -103,6 +109,8 @@ impl Dashboard {
             connections_tab: DevicesTab::new(),
             statistics_tab: StatisticsTab::new(),
             settings_tab: SettingsTab::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            overlay_tab: components::OverlayTab::new(),
             #[cfg(not(target_arch = "wasm32"))]
             installation_tab: components::InstallationTab::new(),
             logs_tab: LogsTab::new(),
@@ -307,6 +315,10 @@ impl eframe::App for Dashboard {
                             }
                             Tab::Settings => {
                                 requests.extend(self.settings_tab.ui(ui));
+                            }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            Tab::Overlay => {
+                                self.overlay_tab.ui(ui);
                             }
                             #[cfg(not(target_arch = "wasm32"))]
                             Tab::Installation => {

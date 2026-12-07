@@ -40,7 +40,9 @@ PC VR ゲームを Wi-Fi / USB 経由でスタンドアロン VR ヘッドセッ
 - **VR 内グローバル設定 UI (`Prefs`)**: 右クリック方式（`Touch+Trig` / `Click+Trig` / `B・Y`）、アニメーション切替（`Smooth` / `Instant`）、リストウォッチ視線感度、新規パネル既定形状／幅、スクロール速度、オーバーレイ上限 FPS（`30 / 45 / 60`）を VR 内で変更できます。
 - **スリム操作レール & 2 カラム設定インスペクター**: フォーカス中パネル下部にスリムな `[ソース名 ▾] [⚙] [✕]` レールを配置。`⚙` 押下で 2 カラム設定シート（アンカー・`Pin Always`・`Lock Position`・`Curved Glass`・`View Only`・ドラッグ対応 `Size / Opacity / Brightness / Curvature` スライダー）が展開します。
 - **割り込み可能な高速空間アニメーション**: すべて 220ms 未満の `cubic-bezier(0.23, 1, 0.32, 1)` イーズアウト、トリガー基準（`scale 0.94 → 1.0`）の出現、約 25% 高速な退場、高頻度操作（タイピング・ポインター）は無アニメーションを徹底し、OpenXR コンポジタ GPU 上でゼロ再描画フェードします。
-- **フル配列 6 段仮想キーボード & 日本語 IME 対応**: `Esc` / `F1–F12` / QWERTY / ナビゲーションキー / `Copy`・`Paste` / 位置ロック、`あ/A`（`Alt+半角/全角`）IME 切替、Windows IMM32 変換候補バー表示、CJK フォントフォールバック対応。
+- **コンパクト 75% / フルサイズ 100% 仮想キーボード（ANSI / JIS 切替）＋ 独立テンキー**: 右上に `PrtSc / Ins / Del`・右下に逆 T 字十字キーを収めた 75% コンパクト配列（独立浮遊 **テンキー** オーバーレイ `[123]` 呼び出し対応）と 100% フルサイズ配列を切替可能。**ANSI（英語）**／**JIS（日本語 109）** 配列の両方に対応し、文字変換は OS 標準の IME をそのまま利用します。さらにホバー時の O(1) ダーティ矩形部分描画・GPU 部分転送により、キーボード操作中のフレームレート低下を解消しています。
+- **オプトイン式ローカル音声入力（Speech-to-Text）**: 初期状態は OFF・事前ダウンロードゼロ。**ALVR Dashboard の `Overlay` タブ** からオプトインを有効にし、**Whisper Small (Q5_1)**・**Whisper Large-v3-Turbo (Q5_0)**・**Kotoba-Whisper v2.0**・**Phonon-2 (EN)**・**Phonon-2.5 (多言語)** など有力なモデルを任意に選んでダウンロード・切替でき、VR キーボードのマイクボタンから音声入力できます。
+- **ALVR Dashboard `Overlay` タブ**: キーボード配列／サイズ、手首視線角度、右クリック方式、上限 FPS、通知設定、マイク選択、オプトイン音声モデルのダウンロード／削除／テストを PC の ALVR Dashboard から一括管理でき、HMD 側とリアルタイム同期します（`overlay_host_config.json`）。
 - **Windows トースト通知転送**: `UserNotificationListener` 経由で Windows の通知を VR 内にトースト表示。
 - **ハンドトラッキング操作**: 人差し指レイによるポインティングと親指・人差し指ピンチによるクリック操作（ヒステリシス付き）。
 - **レイアウト永続化**: パネルの配置・サイズ・曲率・アンカー・不透明度を `overlay_layout.json` に自動保存。
@@ -93,9 +95,10 @@ ALVR が対応する OpenXR Android ヘッドセット全般で動作します�
 
 | クレート / ファイル | 役割 |
 | :--- | :--- |
-| `alvr/overlay_protocol` | 通信プロトコル（`OverlayClientPacket` / `OverlayServerPacket`）、パネル・アトラス・IME・システム状態・通知の型定義 |
-| `alvr/overlay_server` | バックエンドトレイト、`AtlasPacker`、`FramePacer`、Annex-B NAL パーサ、Win32 DXGI DD + WGC キャプチャ、NVENC FFI、Win32 入力／IMM32 IME、WASAPI 音量／バッテリー、WinRT 通知 |
-| `alvr/overlay_client` | Quad/Cylinder レイキャスト、`InputMaskState`、`OverlayManager`、SDF UI キャンバス（`ui_canvas.rs`）＆ウィジェット（`ui_widgets.rs`）、レイアウト永続化 |
+| `alvr/overlay_protocol` | 通信プロトコル（`OverlayClientPacket` / `OverlayServerPacket`）、パネル・アトラス・ホスト設定・音声入力・システム状態・通知の型定義 |
+| `alvr/overlay_server` | バックエンドトレイト、`AtlasPacker`、`FramePacer`、Annex-B NAL パーサ、Win32 DXGI DD + WGC キャプチャ、NVENC FFI、Win32 入力送出、WASAPI 音量／バッテリー、WinRT 通知、オプトイン音声認識エンジン（`whisper.cpp` / `Phonon-2`・`2.5`） |
+| `alvr/overlay_client` | Quad/Cylinder レイキャスト、`InputMaskState`、`OverlayManager`、O(1) ダーティ矩形キャッシュ付き高速 SDF UI キャンバス（`ui_canvas.rs`）＆ウィジェット（`ui_widgets.rs`）、レイアウト永続化 |
+| `alvr/dashboard` | オーバーレイ設定およびオプトイン音声モデルのダウンロード・管理を行う ALVR Dashboard 専用 `Overlay` タブ |
 | `alvr/graphics/src/overlay.rs` | `OverlayAtlasRenderer`（OES → sRGB ミップマップ付きスワップチェーン）および `OverlayUiRenderer`（`wgpu` ステージング → FBO 描画、Adreno UBWC 安全設計） |
 | `alvr/client_openxr/src/overlay.rs` | 専用 2 本目 `MediaCodec` デコーダ管理、OpenXR `Quad` / `CylinderKHR` + `XR_FB_composition_layer_settings` + `XR_KHR_composition_layer_color_scale_bias` 提出 |
 

@@ -297,6 +297,8 @@ dependencies = [
  "alvr_events",
  "alvr_filesystem",
  "alvr_gui_common",
+ "alvr_overlay_protocol",
+ "alvr_overlay_server",
  "alvr_packets",
  "alvr_server_io",
  "alvr_session",
@@ -428,7 +430,12 @@ dependencies = [
  "alvr_session",
  "cc",
  "chrono",
+ "cpal",
+ "serde",
+ "serde_json",
+ "ureq",
  "windows 0.62.2",
+ "zip",
 ]
 
 [[package]]

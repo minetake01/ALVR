@@ -1,10 +1,15 @@
-use crate::ui_canvas::{IconKind, Rgba, UiCanvas};
-use alvr_common::glam::Vec2;
-use alvr_overlay_protocol::{
-    CaptureSourceId, CaptureSourceInfo, HostNotification, HostSystemStatus, ImeCandidateState,
-    OverlayAnchor, OverlayId, OverlayPanelConfig, OverlayShape, StreamMetricsSnapshot,
+use crate::ui_canvas::{FontWeight, IconKind, Rgba, UiCanvas};
+use alvr_common::glam::{UVec2, Vec2};
+pub use alvr_overlay_protocol::{
+    DominantHand, GlanceSensitivity, KeyboardLayout, KeyboardMode, NotifPosition,
+    OverlayHostConfig, RightClickMode, VoiceLanguage, VoiceModelId, VoiceStatus,
 };
-use serde::{Deserialize, Serialize};
+use alvr_overlay_protocol::{
+    CaptureSourceId, CaptureSourceInfo, HostNotification, HostSystemStatus, OverlayAnchor,
+    OverlayId, OverlayPanelConfig, OverlayShape, StreamMetricsSnapshot,
+};
+
+pub type GlobalOverlayPrefs = OverlayHostConfig;
 
 pub const TOOLBAR_TEX_W: u32 = 500;
 pub const TOOLBAR_TEX_H: u32 = 72;
@@ -16,14 +21,35 @@ pub const WRIST_MENU_TEX_W: u32 = 520;
 pub const WRIST_MENU_TEX_H: u32 = 276;
 pub const PICKER_TEX_W: u32 = 600;
 pub const PICKER_TEX_H: u32 = 440;
-pub const KEYBOARD_TEX_W: u32 = 1160;
-pub const KEYBOARD_TEX_H: u32 = 460;
+pub const KEYBOARD_COMPACT_TEX_W: u32 = 1080;
+pub const KEYBOARD_COMPACT_TEX_H: u32 = 430;
+pub const KEYBOARD_FULL_TEX_W: u32 = 1480;
+pub const KEYBOARD_FULL_TEX_H: u32 = 430;
+pub const NUMPAD_TEX_W: u32 = 300;
+pub const NUMPAD_TEX_H: u32 = 380;
 pub const METRICS_TEX_W: u32 = 600;
 pub const METRICS_TEX_H: u32 = 420;
 pub const GLOBAL_SETTINGS_TEX_W: u32 = 620;
 pub const GLOBAL_SETTINGS_TEX_H: u32 = 410;
 pub const NOTIF_TEX_W: u32 = 500;
 pub const NOTIF_TEX_H: u32 = 110;
+
+pub fn keyboard_tex_size(mode: KeyboardMode) -> UVec2 {
+    match mode {
+        KeyboardMode::Compact => UVec2::new(KEYBOARD_COMPACT_TEX_W, KEYBOARD_COMPACT_TEX_H),
+        KeyboardMode::FullSize => UVec2::new(KEYBOARD_FULL_TEX_W, KEYBOARD_FULL_TEX_H),
+    }
+}
+
+/// Computes a conservative pixel bounding box `[x, y, width, height]` for a button's UV rect,
+/// padded by `pad` pixels for borders/anti-aliasing during incremental dirty-rect updates.
+pub fn button_pixel_bbox(rect_uv: [f32; 4], tex_w: u32, tex_h: u32, pad: u32) -> (u32, u32, u32, u32) {
+    let x0 = ((rect_uv[0] * tex_w as f32).floor() as i32 - pad as i32).clamp(0, tex_w as i32) as u32;
+    let y0 = ((rect_uv[1] * tex_h as f32).floor() as i32 - pad as i32).clamp(0, tex_h as i32) as u32;
+    let x1 = ((rect_uv[2] * tex_w as f32).ceil() as i32 + pad as i32).clamp(0, tex_w as i32) as u32;
+    let y1 = ((rect_uv[3] * tex_h as f32).ceil() as i32 + pad as i32).clamp(0, tex_h as i32) as u32;
+    (x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonStyle {
@@ -33,12 +59,17 @@ pub enum ButtonStyle {
     Danger,
     Subtle,
     Slider,
+    KeyAlpha,
+    KeyMod,
+    KeyPrimary,
 }
 
 #[derive(Clone, Debug)]
 pub struct UiButton<A: Clone> {
     /// Normalized `(u0, v0, u1, v1)` where `(0, 0)` is top-left and `(1, 1)` is bottom-right.
     pub rect_uv: [f32; 4],
+    /// Optional second rect for L-shaped keys (e.g. JIS/ISO inverted-L Enter bottom stem).
+    pub extra_rect_uv: Option<[f32; 4]>,
     pub label: String,
     pub value_text: Option<String>,
     pub icon: Option<IconKind>,
@@ -52,6 +83,7 @@ impl<A: Clone> UiButton<A> {
     pub fn simple(rect_uv: [f32; 4], label: impl Into<String>, style: ButtonStyle, action: A) -> Self {
         Self {
             rect_uv,
+            extra_rect_uv: None,
             label: label.into(),
             value_text: None,
             icon: None,
@@ -69,6 +101,7 @@ impl<A: Clone> UiButton<A> {
     ) -> Self {
         Self {
             rect_uv,
+            extra_rect_uv: None,
             label: String::new(),
             value_text: None,
             icon: Some(icon),
@@ -79,10 +112,32 @@ impl<A: Clone> UiButton<A> {
     }
 
     pub fn contains_uv(&self, uv: Vec2) -> bool {
-        uv.x >= self.rect_uv[0]
-            && uv.x <= self.rect_uv[2]
-            && uv.y >= self.rect_uv[1]
-            && uv.y <= self.rect_uv[3]
+        let in_rect = |r: [f32; 4]| uv.x >= r[0] && uv.x <= r[2] && uv.y >= r[1] && uv.y <= r[3];
+        if in_rect(self.rect_uv) {
+            return true;
+        }
+        if let Some(extra) = self.extra_rect_uv {
+            if in_rect(extra) {
+                return true;
+            }
+            // Seamless vertical bridge connecting top wing and bottom stem
+            let bridge = [extra[0], self.rect_uv[3], extra[2], extra[1]];
+            if in_rect(bridge) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns the 1 or 2 tight pixel-clear rects covered by this button without touching notches
+    /// belonging to neighboring keys (e.g., `]` next to JIS L-shaped Enter).
+    pub fn sub_rects_uv(&self) -> Vec<[f32; 4]> {
+        if let Some(extra) = self.extra_rect_uv {
+            // Top wing + full-height right stem (union covers the exact L-shape cleanly)
+            vec![self.rect_uv, [extra[0], self.rect_uv[1], extra[2], extra[3]]]
+        } else {
+            vec![self.rect_uv]
+        }
     }
 
     pub fn slider_fraction_from_uv(&self, uv: Vec2) -> f32 {
@@ -143,115 +198,12 @@ pub enum WristWatchAction {
     ToggleQuickMenu,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RightClickMode {
-    /// Touch A/X + Pull Trigger (standard Quest Touch modifier) or direct B/Y.
-    TouchModTrigger,
-    /// Press A/X + Pull Trigger (avoids accidental capacitive touch) or direct B/Y.
-    ClickModTrigger,
-    /// Direct B/Y button only.
-    DirectSecondary,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DominantHand {
-    /// Right-handed: Wrist Watch sits on the Left wrist.
-    Right,
-    /// Left-handed: Wrist Watch sits on the Right wrist.
-    Left,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GlanceSensitivity {
-    Tight,
-    Normal,
-    Wide,
-}
-
-impl GlanceSensitivity {
-    /// Cosine of the half-angle gaze cone required to reveal the wrist watch.
-    pub fn enter_dot_threshold(self) -> f32 {
-        match self {
-            Self::Tight => 0.970,  // ~14° half-angle
-            Self::Normal => 0.951, // ~18° half-angle
-            Self::Wide => 0.914,   // ~24° half-angle
-        }
-    }
-
-    /// Cosine of the wider hysteresis half-angle cone that keeps an already-visible watch open
-    /// while reading or glancing up to its quick menu.
-    pub fn maintain_dot_threshold(self) -> f32 {
-        match self {
-            Self::Tight => 0.934,  // ~21° half-angle
-            Self::Normal => 0.899, // ~26° half-angle
-            Self::Wide => 0.848,   // ~32° half-angle
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NotifPosition {
-    TopRight,
-    TopCenter,
-    BottomCenter,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
     Display,
     Keyboard,
     Alerts,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
-#[serde(default)]
-pub struct GlobalOverlayPrefs {
-    pub dominant_hand: DominantHand,
-    pub right_click_mode: RightClickMode,
-    pub reduced_motion: bool,
-    pub pointer_smoothing: f32,
-    pub scroll_speed: f32,
-    pub glance_sensitivity: GlanceSensitivity,
-    pub wrist_scale: f32,
-    pub default_curved: bool,
-    pub default_width_m: f32,
-    pub max_fps: u32,
-    pub keyboard_scale: f32,
-    pub keyboard_auto_hide: bool,
-    pub notifications_enabled: bool,
-    pub notification_scale: f32,
-    pub notification_pos: NotifPosition,
-    pub low_battery_warn_pct: u8,
-}
-
-impl Default for GlobalOverlayPrefs {
-    fn default() -> Self {
-        Self::new(45, true)
-    }
-}
-
-impl GlobalOverlayPrefs {
-    pub fn new(default_max_fps: u32, supports_cylinder: bool) -> Self {
-        Self {
-            dominant_hand: DominantHand::Right,
-            right_click_mode: RightClickMode::TouchModTrigger,
-            reduced_motion: false,
-            pointer_smoothing: 0.25,
-            scroll_speed: 0.28,
-            glance_sensitivity: GlanceSensitivity::Normal,
-            wrist_scale: 1.0,
-            default_curved: supports_cylinder,
-            default_width_m: 1.35,
-            max_fps: default_max_fps,
-            keyboard_scale: 1.0,
-            keyboard_auto_hide: true,
-            notifications_enabled: true,
-            notification_scale: 1.0,
-            notification_pos: NotifPosition::TopRight,
-            low_battery_warn_pct: 20,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -292,8 +244,11 @@ pub enum GlobalSettingsAction {
     SetGlanceSensitivity(GlanceSensitivity),
     SetDefaultCurved(bool),
     SetMaxFps(u32),
+    SetKeyboardMode(KeyboardMode),
+    SetKeyboardLayout(KeyboardLayout),
     SetKeyboardAutoHide(bool),
     ToggleKeyboardNow,
+    ToggleNumpadNow,
     SetNotificationsEnabled(bool),
     SetNotificationPos(NotifPosition),
     SetLowBatteryWarn(u8),
@@ -320,11 +275,16 @@ pub enum KeyboardAction {
     ToggleShift,
     ToggleCtrl,
     ToggleAlt,
-    ToggleIme,
+    ToggleNumpad,
+    ToggleVoice,
     ToggleMoveLock,
-    SelectImeCandidate(u32),
-    CommitIme,
-    CancelIme,
+    Close,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NumpadAction {
+    VirtualKey(u16),
+    ToggleMoveLock,
     Close,
 }
 
@@ -344,6 +304,10 @@ fn button_colors(style: ButtonStyle, hovered: bool) -> (Rgba, Option<Rgba>, Rgba
         (ButtonStyle::Active, false) => Rgba::BTN_ACTIVE,
         (ButtonStyle::WarmActive, true) => Rgba(92, 68, 30, 248),
         (ButtonStyle::WarmActive, false) => Rgba(74, 54, 24, 242),
+        (ButtonStyle::KeyPrimary, true) => Rgba::KEY_PRIMARY_HOVER,
+        (ButtonStyle::KeyPrimary, false) => Rgba::KEY_PRIMARY,
+        (ButtonStyle::KeyAlpha, false) => Rgba::KEY_ALPHA,
+        (ButtonStyle::KeyMod, false) => Rgba::KEY_MOD,
         (_, true) => Rgba::BTN_HOVER,
         (ButtonStyle::Subtle, false) => Rgba::CARD_BG,
         _ => Rgba::BTN_NORMAL,
@@ -358,12 +322,15 @@ fn button_colors(style: ButtonStyle, hovered: bool) -> (Rgba, Option<Rgba>, Rgba
         match style {
             ButtonStyle::Active => Some(Rgba::ACCENT),
             ButtonStyle::WarmActive => Some(Rgba::AMBER),
+            ButtonStyle::KeyPrimary => Some(Rgba::KEY_PRIMARY_BORDER),
+            ButtonStyle::KeyAlpha | ButtonStyle::KeyMod => Some(Rgba::KEY_RIM),
             _ => None,
         }
     };
     let fg = match style {
         ButtonStyle::Active => Rgba::ACCENT,
         ButtonStyle::WarmActive => Rgba::AMBER,
+        ButtonStyle::KeyMod if !hovered => Rgba(198, 206, 220, 255),
         _ => Rgba::TEXT_PRIMARY,
     };
     (bg, border, fg)
@@ -383,6 +350,7 @@ pub fn build_toolbar_buttons(
     vec![
         UiButton {
             rect_uv: [0.02, 0.14, 0.72, 0.86],
+            extra_rect_uv: None,
             label: source_title.to_owned(),
             value_text: Some(if pinned { format!("Pinned  •  {source_tag}") } else { source_tag.to_owned() }),
             icon: Some(IconKind::ChevronDown),
@@ -441,28 +409,32 @@ pub fn render_toolbar(
                 Rgba::ACCENT
             };
             canvas.fill_circle(x + 18.0, y + bh * 0.5, 4.5, dot_color);
-            let tw = canvas.measure_text_width(tag, 15.0);
+            let tw = canvas.measure_text_width_weighted(tag, 14.5, FontWeight::Medium);
             let title_w = (bw - tw - 76.0).max(50.0);
-            canvas.draw_text(
+            canvas.draw_text_in_rect(
                 &btn.label,
                 x + 32.0,
-                y + (bh - 20.0) * 0.42,
+                y,
                 title_w,
-                20.0,
+                bh,
+                18.5,
+                FontWeight::SemiBold,
                 Rgba::TEXT_PRIMARY,
                 false,
             );
-            canvas.draw_text(
+            canvas.draw_text_in_rect(
                 tag,
                 x + bw - tw - 36.0,
-                y + (bh - 15.0) * 0.44,
+                y,
                 tw + 4.0,
-                15.0,
+                bh,
+                14.5,
+                FontWeight::Medium,
                 if tag.starts_with("Pinned") { Rgba::AMBER } else { Rgba::TEXT_MUTED },
                 false,
             );
             if let Some(icon) = btn.icon {
-                canvas.draw_icon(icon, x + bw - 20.0, y + bh * 0.5, 14.0, Rgba::TEXT_MUTED);
+                canvas.draw_icon(icon, x + bw - 20.0, y + bh * 0.5, 15.0, Rgba::TEXT_MUTED);
             }
         } else if let Some(icon) = btn.icon {
             canvas.draw_icon(icon, x + bw * 0.5, y + bh * 0.5, 21.0, fg);
@@ -501,6 +473,7 @@ pub fn build_settings_buttons(
     for (anchor, label, icon, rect) in anchors {
         out.push(UiButton {
             rect_uv: rect,
+            extra_rect_uv: None,
             label: label.into(),
             value_text: None,
             icon: Some(icon),
@@ -532,7 +505,11 @@ pub fn build_settings_buttons(
             [0.03, 0.638, 0.405, 0.738],
             "Lock Position",
             if extras.move_locked { "ON" } else { "OFF" },
-            IconKind::Lock,
+            if extras.move_locked {
+                IconKind::Lock
+            } else {
+                IconKind::Unlock
+            },
             if extras.move_locked {
                 ButtonStyle::Active
             } else {
@@ -568,6 +545,7 @@ pub fn build_settings_buttons(
     for (rect, label, state_txt, icon, style, action) in toggles {
         out.push(UiButton {
             rect_uv: rect,
+            extra_rect_uv: None,
             label: label.into(),
             value_text: Some(state_txt.into()),
             icon: Some(icon),
@@ -619,6 +597,7 @@ pub fn build_settings_buttons(
     for (rect, label, val_txt, icon, frac, kind) in sliders {
         out.push(UiButton {
             rect_uv: rect,
+            extra_rect_uv: None,
             label: label.into(),
             value_text: Some(val_txt),
             icon: Some(icon),
@@ -646,9 +625,9 @@ pub fn render_panel_settings(
     canvas.draw_line(0.422 * w, 24.0, 0.422 * w, h - 24.0, 1.2, Rgba::PANEL_BORDER);
 
     // Quiet uppercase micro-headers
-    canvas.draw_text("ANCHOR", 0.036 * w, 0.055 * h, 160.0, 15.0, Rgba::TEXT_MUTED, false);
-    canvas.draw_text("BEHAVIOR", 0.036 * w, 0.455 * h, 160.0, 15.0, Rgba::TEXT_MUTED, false);
-    canvas.draw_text("OPTICS & SCALE", 0.448 * w, 0.055 * h, 240.0, 15.0, Rgba::TEXT_MUTED, false);
+    canvas.draw_text_weighted("ANCHOR", 0.036 * w, 0.055 * h, 160.0, 13.5, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
+    canvas.draw_text_weighted("BEHAVIOR", 0.036 * w, 0.455 * h, 160.0, 13.5, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
+    canvas.draw_text_weighted("OPTICS & SCALE", 0.448 * w, 0.055 * h, 240.0, 13.5, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
 
     for (idx, btn) in buttons.iter().enumerate() {
         let x = btn.rect_uv[0] * w;
@@ -662,18 +641,31 @@ pub fn render_panel_settings(
             if hovered {
                 canvas.stroke_rounded_rect(x, y, bw, bh, 12.0, 1.4, Rgba::HOVER_RIM);
             }
+            let top_h = bh * 0.48;
             if let Some(icon) = btn.icon {
-                canvas.draw_icon(icon, x + 20.0, y + 20.0, 16.0, Rgba::TEXT_MUTED);
+                canvas.draw_icon(icon, x + 20.0, y + top_h * 0.56, 16.0, Rgba::TEXT_MUTED);
             }
-            canvas.draw_text(&btn.label, x + 36.0, y + 10.0, 160.0, 18.0, Rgba::TEXT_PRIMARY, false);
+            canvas.draw_text_in_rect(
+                &btn.label,
+                x + 36.0,
+                y + 2.0,
+                160.0,
+                top_h,
+                16.5,
+                FontWeight::Medium,
+                Rgba::TEXT_PRIMARY,
+                false,
+            );
             if let Some(val) = &btn.value_text {
-                let vw = canvas.measure_text_width(val, 17.0);
-                canvas.draw_text(
+                let vw = canvas.measure_text_width_weighted(val, 15.5, FontWeight::SemiBold);
+                canvas.draw_text_in_rect(
                     val,
                     x + bw - vw - 14.0,
-                    y + 11.0,
+                    y + 2.0,
                     vw + 4.0,
-                    17.0,
+                    top_h,
+                    15.5,
+                    FontWeight::SemiBold,
                     Rgba::ACCENT,
                     false,
                 );
@@ -699,22 +691,26 @@ pub fn render_panel_settings(
             if let Some(icon) = btn.icon {
                 canvas.draw_icon(icon, x + 20.0, y + bh * 0.5, 16.0, fg);
             }
-            canvas.draw_text(
+            canvas.draw_text_in_rect(
                 &btn.label,
                 x + 36.0,
-                y + (bh - 17.0) * 0.42,
-                bw - 94.0,
-                17.0,
+                y,
+                bw - 92.0,
+                bh,
+                16.0,
+                FontWeight::Medium,
                 Rgba::TEXT_PRIMARY,
                 false,
             );
-            let sw = canvas.measure_text_width(state_txt, 14.0);
-            canvas.draw_text(
+            let sw = canvas.measure_text_width_weighted(state_txt, 13.0, FontWeight::SemiBold);
+            canvas.draw_text_in_rect(
                 state_txt,
                 x + bw - sw - 12.0,
-                y + (bh - 14.0) * 0.44,
+                y,
                 sw + 4.0,
-                14.0,
+                bh,
+                13.0,
+                FontWeight::SemiBold,
                 if matches!(btn.style, ButtonStyle::Active | ButtonStyle::WarmActive) {
                     fg
                 } else {
@@ -722,29 +718,31 @@ pub fn render_panel_settings(
                 },
                 false,
             );
+        } else if let Some(icon) = btn.icon {
+            canvas.draw_icon(icon, x + 20.0, y + bh * 0.5, 16.0, fg);
+            canvas.draw_text_in_rect(
+                &btn.label,
+                x + 34.0,
+                y,
+                (bw - 40.0).max(20.0),
+                bh,
+                16.0,
+                if btn.style == ButtonStyle::Active { FontWeight::SemiBold } else { FontWeight::Medium },
+                Rgba::TEXT_PRIMARY,
+                false,
+            );
         } else {
-            if let Some(icon) = btn.icon {
-                canvas.draw_icon(icon, x + 20.0, y + bh * 0.5, 16.0, fg);
-                canvas.draw_text(
-                    &btn.label,
-                    x + 34.0,
-                    y + (bh - 17.0) * 0.42,
-                    (bw - 40.0).max(20.0),
-                    17.0,
-                    Rgba::TEXT_PRIMARY,
-                    false,
-                );
-            } else {
-                canvas.draw_text(
-                    &btn.label,
-                    x + 6.0,
-                    y + (bh - 17.0) * 0.42,
-                    bw - 12.0,
-                    17.0,
-                    Rgba::TEXT_PRIMARY,
-                    true,
-                );
-            }
+            canvas.draw_text_in_rect(
+                &btn.label,
+                x + 6.0,
+                y,
+                bw - 12.0,
+                bh,
+                16.0,
+                FontWeight::Medium,
+                Rgba::TEXT_PRIMARY,
+                true,
+            );
         }
     }
 
@@ -815,7 +813,7 @@ pub fn render_wrist_watch(
     } else {
         &status.local_time_hhmm
     };
-    canvas.draw_text(time_str, 24.0, 22.0, 160.0, 44.0, Rgba::TEXT_PRIMARY, false);
+    canvas.draw_text_weighted(time_str, 24.0, 22.0, 160.0, 44.0, FontWeight::SemiBold, Rgba::TEXT_PRIMARY, false);
 
     let hmd_pct = hmd_battery.unwrap_or(0);
     let bat_col = if hmd_pct >= 45 {
@@ -837,7 +835,7 @@ pub fn render_wrist_watch(
         Some(p) => format!("{p}%  •  {mins}m"),
         None => format!("--%  •  {mins}m"),
     };
-    canvas.draw_text(&sub_line, 72.0, 96.0, 118.0, 18.0, Rgba::TEXT_MUTED, false);
+    canvas.draw_text_in_rect(&sub_line, 72.0, gy - 6.0, 118.0, 20.0, 16.5, FontWeight::Medium, Rgba::TEXT_MUTED, false);
 
     // Subtle vertical divider before action cluster
     canvas.draw_line(0.445 * w, 24.0, 0.445 * w, h - 24.0, 1.2, Rgba::PANEL_BORDER);
@@ -877,6 +875,7 @@ pub fn build_wrist_menu_buttons(
         // Row 1: 6 crisp compact actions
         UiButton {
             rect_uv: [0.03, 0.06, 0.178, 0.34],
+            extra_rect_uv: None,
             label: "Add".into(),
             value_text: None,
             icon: Some(IconKind::Plus),
@@ -886,6 +885,7 @@ pub fn build_wrist_menu_buttons(
         },
         UiButton {
             rect_uv: [0.188, 0.06, 0.336, 0.34],
+            extra_rect_uv: None,
             label: "Center".into(),
             value_text: None,
             icon: Some(IconKind::Recenter),
@@ -895,6 +895,7 @@ pub fn build_wrist_menu_buttons(
         },
         UiButton {
             rect_uv: [0.346, 0.06, 0.494, 0.34],
+            extra_rect_uv: None,
             label: "Stats".into(),
             value_text: None,
             icon: Some(IconKind::Chart),
@@ -908,6 +909,7 @@ pub fn build_wrist_menu_buttons(
         },
         UiButton {
             rect_uv: [0.504, 0.06, 0.652, 0.34],
+            extra_rect_uv: None,
             label: "Prefs".into(),
             value_text: None,
             icon: Some(IconKind::Gear),
@@ -921,6 +923,7 @@ pub fn build_wrist_menu_buttons(
         },
         UiButton {
             rect_uv: [0.662, 0.06, 0.810, 0.34],
+            extra_rect_uv: None,
             label: "Save".into(),
             value_text: None,
             icon: Some(IconKind::Save),
@@ -930,6 +933,7 @@ pub fn build_wrist_menu_buttons(
         },
         UiButton {
             rect_uv: [0.820, 0.06, 0.970, 0.34],
+            extra_rect_uv: None,
             label: "Clear".into(),
             value_text: None,
             icon: Some(IconKind::Trash),
@@ -954,6 +958,7 @@ pub fn build_wrist_menu_buttons(
         ),
         UiButton {
             rect_uv: [0.182, 0.40, 0.970, 0.66],
+            extra_rect_uv: None,
             label: "Volume".into(),
             value_text: Some(if muted {
                 "Muted".into()
@@ -1009,12 +1014,14 @@ pub fn render_wrist_menu(
         .pc_battery_percent
         .map_or_else(|| "PC AC".into(), |p| format!("PC {p}%"));
     canvas.fill_rounded_rect(0.75 * w, 0.72 * h, 0.215 * w, 0.21 * h, 10.0, Rgba::CARD_BG);
-    canvas.draw_text(
+    canvas.draw_text_in_rect(
         &pc_label,
         0.75 * w + 4.0,
-        0.72 * h + 15.0,
+        0.72 * h,
         0.215 * w - 8.0,
-        16.0,
+        0.21 * h,
+        15.0,
+        FontWeight::Medium,
         Rgba::TEXT_MUTED,
         true,
     );
@@ -1031,10 +1038,11 @@ pub fn render_wrist_menu(
             if hovered {
                 canvas.stroke_rounded_rect(x, y, bw, bh, 12.0, 1.4, Rgba::HOVER_RIM);
             }
-            canvas.draw_text(&btn.label, x + 14.0, y + 7.0, 120.0, 16.0, Rgba::TEXT_MUTED, false);
+            let top_h = bh * 0.46;
+            canvas.draw_text_in_rect(&btn.label, x + 14.0, y + 2.0, 120.0, top_h, 15.0, FontWeight::Medium, Rgba::TEXT_MUTED, false);
             if let Some(val) = &btn.value_text {
-                let vw = canvas.measure_text_width(val, 16.0);
-                canvas.draw_text(val, x + bw - vw - 14.0, y + 7.0, vw + 4.0, 16.0, Rgba::ACCENT, false);
+                let vw = canvas.measure_text_width_weighted(val, 15.0, FontWeight::SemiBold);
+                canvas.draw_text_in_rect(val, x + bw - vw - 14.0, y + 2.0, vw + 4.0, top_h, 15.0, FontWeight::SemiBold, Rgba::ACCENT, false);
             }
             canvas.draw_slider(
                 x + 6.0,
@@ -1058,23 +1066,27 @@ pub fn render_wrist_menu(
                 canvas.draw_icon(icon, x + bw * 0.5, y + bh * 0.5, 22.0, fg);
             } else {
                 canvas.draw_icon(icon, x + bw * 0.5, y + bh * 0.36, 20.0, fg);
-                canvas.draw_text(
+                canvas.draw_text_in_rect(
                     &btn.label,
                     x + 4.0,
-                    y + bh * 0.62,
+                    y + bh * 0.56,
                     bw - 8.0,
-                    16.0,
+                    bh * 0.40,
+                    14.5,
+                    FontWeight::Medium,
                     Rgba::TEXT_PRIMARY,
                     true,
                 );
             }
         } else {
-            canvas.draw_text(
+            canvas.draw_text_in_rect(
                 &btn.label,
                 x + 4.0,
-                y + (bh - 16.0) * 0.40,
+                y,
                 bw - 8.0,
-                16.0,
+                bh,
+                15.5,
+                if btn.style == ButtonStyle::Active { FontWeight::SemiBold } else { FontWeight::Medium },
                 Rgba::TEXT_PRIMARY,
                 true,
             );
@@ -1120,6 +1132,7 @@ pub fn build_picker_buttons(
         };
         buttons.push(UiButton {
             rect_uv: [0.04, y0, 0.96, y1],
+            extra_rect_uv: None,
             label: src.title.clone(),
             value_text: Some(tag),
             icon: Some(icon),
@@ -1160,7 +1173,7 @@ pub fn render_source_picker(
 
     canvas.fill_rounded_rect(3.0, 3.0, w - 6.0, h - 6.0, 20.0, Rgba::PANEL_BG);
     canvas.stroke_rounded_rect(3.0, 3.0, w - 6.0, h - 6.0, 20.0, 1.3, Rgba::PANEL_BORDER);
-    canvas.draw_text(title, 26.0, 24.0, 330.0, 22.0, Rgba::TEXT_PRIMARY, false);
+    canvas.draw_text_in_rect(title, 26.0, 0.045 * h, 330.0, 0.090 * h, 20.5, FontWeight::SemiBold, Rgba::TEXT_PRIMARY, false);
 
     for (idx, btn) in buttons.iter().enumerate() {
         let x = btn.rect_uv[0] * w;
@@ -1179,19 +1192,21 @@ pub fn render_source_picker(
             if let Some(icon) = btn.icon {
                 canvas.draw_icon(icon, x + 24.0, y + bh * 0.5, 20.0, Rgba::ACCENT);
             }
-            let tw = canvas.measure_text_width(tag, 15.0);
+            let tw = canvas.measure_text_width_weighted(tag, 14.0, FontWeight::Regular);
             let title_w = (bw - tw - 72.0).max(80.0);
-            canvas.draw_text(&btn.label, x + 46.0, y + (bh - 19.0) * 0.42, title_w, 19.0, Rgba::TEXT_PRIMARY, false);
-            canvas.draw_text(tag, x + bw - tw - 14.0, y + (bh - 15.0) * 0.44, tw + 4.0, 15.0, Rgba::TEXT_MUTED, false);
+            canvas.draw_text_in_rect(&btn.label, x + 46.0, y, title_w, bh, 17.5, FontWeight::Medium, Rgba::TEXT_PRIMARY, false);
+            canvas.draw_text_in_rect(tag, x + bw - tw - 14.0, y, tw + 4.0, bh, 14.0, FontWeight::Regular, Rgba::TEXT_MUTED, false);
         } else if let Some(icon) = btn.icon {
             canvas.draw_icon(icon, x + bw * 0.5, y + bh * 0.5, 19.0, fg);
         } else {
-            canvas.draw_text(
+            canvas.draw_text_in_rect(
                 &btn.label,
                 x + 6.0,
-                y + (bh - 18.0) * 0.42,
+                y,
                 bw - 12.0,
-                18.0,
+                bh,
+                16.5,
+                FontWeight::Medium,
                 Rgba::TEXT_PRIMARY,
                 true,
             );
@@ -1202,68 +1217,570 @@ pub fn render_source_picker(
 }
 
 // ---------------------------------------------------------------------------
-// 6. Full-Layout Optical Slate Virtual Keyboard + Japanese IME Header
+// 6. Optical Slate Virtual Keyboard (Compact 75% & Full-Size 100%, ANSI & JIS)
 // ---------------------------------------------------------------------------
 
+struct KeySpec {
+    col_u: f32,
+    row: usize,
+    w_u: f32,
+    h_rows: usize,
+    /// Optional bottom-stem `(col_u, row, w_u)` for a single inverted-L JIS/ISO Enter key.
+    l_stem: Option<(f32, usize, f32)>,
+    label: &'static str,
+    shift_label: Option<&'static str>,
+    icon: Option<IconKind>,
+    is_alpha: bool,
+    action: KeyboardAction,
+}
+
+impl KeySpec {
+    const fn alpha(col_u: f32, row: usize, w_u: f32, label: &'static str, vk: u16) -> Self {
+        Self {
+            col_u,
+            row,
+            w_u,
+            h_rows: 1,
+            l_stem: None,
+            label,
+            shift_label: None,
+            icon: None,
+            is_alpha: true,
+            action: KeyboardAction::VirtualKey(vk),
+        }
+    }
+
+    const fn mod_key(col_u: f32, row: usize, w_u: f32, label: &'static str, vk: u16) -> Self {
+        Self {
+            col_u,
+            row,
+            w_u,
+            h_rows: 1,
+            l_stem: None,
+            label,
+            shift_label: None,
+            icon: None,
+            is_alpha: false,
+            action: KeyboardAction::VirtualKey(vk),
+        }
+    }
+
+    const fn icon_key(col_u: f32, row: usize, w_u: f32, icon: IconKind, vk: u16) -> Self {
+        Self {
+            col_u,
+            row,
+            w_u,
+            h_rows: 1,
+            l_stem: None,
+            label: "",
+            shift_label: None,
+            icon: Some(icon),
+            is_alpha: false,
+            action: KeyboardAction::VirtualKey(vk),
+        }
+    }
+
+    const fn icon_label_key(
+        col_u: f32,
+        row: usize,
+        w_u: f32,
+        icon: IconKind,
+        label: &'static str,
+        vk: u16,
+    ) -> Self {
+        Self {
+            col_u,
+            row,
+            w_u,
+            h_rows: 1,
+            l_stem: None,
+            label,
+            shift_label: None,
+            icon: Some(icon),
+            is_alpha: false,
+            action: KeyboardAction::VirtualKey(vk),
+        }
+    }
+
+    const fn sym(
+        col_u: f32,
+        row: usize,
+        w_u: f32,
+        label: &'static str,
+        shift_label: &'static str,
+        vk: u16,
+    ) -> Self {
+        Self {
+            col_u,
+            row,
+            w_u,
+            h_rows: 1,
+            l_stem: None,
+            label,
+            shift_label: Some(shift_label),
+            icon: None,
+            is_alpha: true,
+            action: KeyboardAction::VirtualKey(vk),
+        }
+    }
+
+    const fn tall(
+        col_u: f32,
+        row: usize,
+        w_u: f32,
+        h_rows: usize,
+        label: &'static str,
+        icon: Option<IconKind>,
+        vk: u16,
+    ) -> Self {
+        Self {
+            col_u,
+            row,
+            w_u,
+            h_rows,
+            l_stem: None,
+            label,
+            shift_label: None,
+            icon,
+            is_alpha: false,
+            action: KeyboardAction::VirtualKey(vk),
+        }
+    }
+
+    const fn jis_enter(top_col_u: f32, top_w_u: f32, bot_col_u: f32, bot_w_u: f32) -> Self {
+        Self {
+            col_u: top_col_u,
+            row: 2,
+            w_u: top_w_u,
+            h_rows: 1,
+            l_stem: Some((bot_col_u, 3, bot_w_u)),
+            label: "",
+            shift_label: None,
+            icon: Some(IconKind::CornerDownLeft),
+            is_alpha: false,
+            action: KeyboardAction::VirtualKey(0x0D),
+        }
+    }
+
+    const fn act(
+        col_u: f32,
+        row: usize,
+        w_u: f32,
+        label: &'static str,
+        icon: Option<IconKind>,
+        action: KeyboardAction,
+    ) -> Self {
+        Self {
+            col_u,
+            row,
+            w_u,
+            h_rows: 1,
+            l_stem: None,
+            label,
+            shift_label: None,
+            icon,
+            is_alpha: false,
+            action,
+        }
+    }
+}
+
+fn push_alpha_row(out: &mut Vec<KeySpec>, start_col: f32, row: usize, letters: &[u8]) {
+    const LABELS: [&str; 26] = [
+        "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R",
+        "S", "T", "U", "V", "W", "X", "Y", "Z",
+    ];
+    for (i, &ch) in letters.iter().enumerate() {
+        let idx = (ch - b'A') as usize;
+        out.push(KeySpec::alpha(start_col + i as f32, row, 1.0, LABELS[idx], ch as u16));
+    }
+}
+
+fn push_number_keys(out: &mut Vec<KeySpec>, start_col: f32, row: usize, layout: KeyboardLayout) {
+    let specs: [(&str, &str, u16); 10] = match layout {
+        KeyboardLayout::Ansi => [
+            ("1", "!", b'1' as u16),
+            ("2", "@", b'2' as u16),
+            ("3", "#", b'3' as u16),
+            ("4", "$", b'4' as u16),
+            ("5", "%", b'5' as u16),
+            ("6", "^", b'6' as u16),
+            ("7", "&", b'7' as u16),
+            ("8", "*", b'8' as u16),
+            ("9", "(", b'9' as u16),
+            ("0", ")", b'0' as u16),
+        ],
+        KeyboardLayout::Jis => [
+            ("1", "!", b'1' as u16),
+            ("2", "\"", b'2' as u16),
+            ("3", "#", b'3' as u16),
+            ("4", "$", b'4' as u16),
+            ("5", "%", b'5' as u16),
+            ("6", "&", b'6' as u16),
+            ("7", "'", b'7' as u16),
+            ("8", "(", b'8' as u16),
+            ("9", ")", b'9' as u16),
+            ("0", "0", b'0' as u16),
+        ],
+    };
+    for (i, (l, sl, vk)) in specs.into_iter().enumerate() {
+        out.push(KeySpec::sym(start_col + i as f32, row, 1.0, l, sl, vk));
+    }
+}
+
+fn push_f_keys(out: &mut Vec<KeySpec>, start_col: f32, row: usize, grouped: bool) {
+    const F_LABELS: [&str; 12] = [
+        "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+    ];
+    for i in 0..12 {
+        let group_gap = if grouped { (i / 4) as f32 * 0.5 } else { 0.0 };
+        out.push(KeySpec::mod_key(
+            start_col + i as f32 + group_gap,
+            row,
+            1.0,
+            F_LABELS[i],
+            0x70 + i as u16,
+        ));
+    }
+}
+
+fn build_compact_specs(layout: KeyboardLayout) -> (f32, Vec<KeySpec>) {
+    let mut keys = Vec::with_capacity(88);
+
+    // Row 0 (16.0u): Esc, F1..F12, PrtSc, Ins (above Backspace), Del (far right)
+    keys.push(KeySpec::mod_key(0.0, 0, 1.0, "Esc", 0x1B));
+    push_f_keys(&mut keys, 1.0, 0, false);
+    keys.push(KeySpec::mod_key(13.0, 0, 1.0, "PrtSc", 0x2C));
+    keys.push(KeySpec::mod_key(14.0, 0, 1.0, "Ins", 0x2D));
+    keys.push(KeySpec::mod_key(15.0, 0, 1.0, "Del", 0x2E));
+
+    match layout {
+        KeyboardLayout::Ansi => {
+            keys.push(KeySpec::sym(0.0, 1, 1.0, "`", "~", 0xC0));
+            push_number_keys(&mut keys, 1.0, 1, layout);
+            keys.push(KeySpec::sym(11.0, 1, 1.0, "-", "_", 0xBD));
+            keys.push(KeySpec::sym(12.0, 1, 1.0, "=", "+", 0xBB));
+            keys.push(KeySpec::icon_key(13.0, 1, 2.0, IconKind::Backspace, 0x08));
+            keys.push(KeySpec::mod_key(15.0, 1, 1.0, "PgUp", 0x21));
+
+            keys.push(KeySpec::mod_key(0.0, 2, 1.5, "Tab", 0x09));
+            push_alpha_row(&mut keys, 1.5, 2, b"QWERTYUIOP");
+            keys.push(KeySpec::sym(11.5, 2, 1.0, "[", "{", 0xDB));
+            keys.push(KeySpec::sym(12.5, 2, 1.0, "]", "}", 0xDD));
+            keys.push(KeySpec::sym(13.5, 2, 1.5, "\\", "|", 0xDC));
+            keys.push(KeySpec::mod_key(15.0, 2, 1.0, "PgDn", 0x22));
+
+            keys.push(KeySpec::mod_key(0.0, 3, 1.75, "Caps", 0x14));
+            push_alpha_row(&mut keys, 1.75, 3, b"ASDFGHJKL");
+            keys.push(KeySpec::sym(10.75, 3, 1.0, ";", ":", 0xBA));
+            keys.push(KeySpec::sym(11.75, 3, 1.0, "'", "\"", 0xDE));
+            keys.push(KeySpec::icon_label_key(12.75, 3, 2.25, IconKind::CornerDownLeft, "Enter", 0x0D));
+            keys.push(KeySpec::mod_key(15.0, 3, 1.0, "Home", 0x24));
+
+            keys.push(KeySpec::act(0.0, 4, 2.25, "Shift", Some(IconKind::Shift), KeyboardAction::ToggleShift));
+            push_alpha_row(&mut keys, 2.25, 4, b"ZXCVBNM");
+            keys.push(KeySpec::sym(9.25, 4, 1.0, ",", "<", 0xBC));
+            keys.push(KeySpec::sym(10.25, 4, 1.0, ".", ">", 0xBE));
+            keys.push(KeySpec::sym(11.25, 4, 1.0, "/", "?", 0xBF));
+            keys.push(KeySpec::act(12.25, 4, 1.75, "Shift", Some(IconKind::Shift), KeyboardAction::ToggleShift));
+            keys.push(KeySpec::icon_key(14.0, 4, 1.0, IconKind::ArrowUp, 0x26));
+            keys.push(KeySpec::mod_key(15.0, 4, 1.0, "End", 0x23));
+
+            keys.push(KeySpec::act(0.0, 5, 1.25, "Ctrl", None, KeyboardAction::ToggleCtrl));
+            keys.push(KeySpec::mod_key(1.25, 5, 1.25, "Win", 0x5B));
+            keys.push(KeySpec::act(2.5, 5, 1.25, "Alt", None, KeyboardAction::ToggleAlt));
+            keys.push(KeySpec::alpha(3.75, 5, 6.25, "Space", 0x20));
+            keys.push(KeySpec::act(10.0, 5, 1.0, "Alt", None, KeyboardAction::ToggleAlt));
+            keys.push(KeySpec::mod_key(11.0, 5, 1.0, "Menu", 0x5D));
+            keys.push(KeySpec::act(12.0, 5, 1.0, "Ctrl", None, KeyboardAction::ToggleCtrl));
+            keys.push(KeySpec::icon_key(13.0, 5, 1.0, IconKind::ArrowLeft, 0x25));
+            keys.push(KeySpec::icon_key(14.0, 5, 1.0, IconKind::ArrowDown, 0x28));
+            keys.push(KeySpec::icon_key(15.0, 5, 1.0, IconKind::ArrowRight, 0x27));
+        }
+        KeyboardLayout::Jis => {
+            keys.push(KeySpec::mod_key(0.0, 1, 1.0, "半/全", 0xF3));
+            push_number_keys(&mut keys, 1.0, 1, layout);
+            keys.push(KeySpec::sym(11.0, 1, 1.0, "-", "=", 0xBD));
+            keys.push(KeySpec::sym(12.0, 1, 1.0, "^", "~", 0xDE));
+            keys.push(KeySpec::sym(13.0, 1, 1.0, "¥", "|", 0xDC));
+            keys.push(KeySpec::icon_key(14.0, 1, 1.0, IconKind::Backspace, 0x08));
+            keys.push(KeySpec::mod_key(15.0, 1, 1.0, "PgUp", 0x21));
+
+            keys.push(KeySpec::mod_key(0.0, 2, 1.5, "Tab", 0x09));
+            push_alpha_row(&mut keys, 1.5, 2, b"QWERTYUIOP");
+            keys.push(KeySpec::sym(11.5, 2, 1.0, "@", "`", 0xC0));
+            keys.push(KeySpec::sym(12.5, 2, 1.0, "[", "{", 0xDB));
+            // Single inverted-L JIS Enter spanning Row 2 (13.5..15.0) and Row 3 (13.75..15.0)
+            keys.push(KeySpec::jis_enter(13.5, 1.5, 13.75, 1.25));
+            keys.push(KeySpec::mod_key(15.0, 2, 1.0, "PgDn", 0x22));
+
+            keys.push(KeySpec::mod_key(0.0, 3, 1.75, "英数", 0xF0));
+            push_alpha_row(&mut keys, 1.75, 3, b"ASDFGHJKL");
+            keys.push(KeySpec::sym(10.75, 3, 1.0, ";", "+", 0xBB));
+            keys.push(KeySpec::sym(11.75, 3, 1.0, ":", "*", 0xBA));
+            keys.push(KeySpec::sym(12.75, 3, 1.0, "]", "}", 0xDD));
+            keys.push(KeySpec::mod_key(15.0, 3, 1.0, "Home", 0x24));
+
+            keys.push(KeySpec::act(0.0, 4, 1.75, "Shift", Some(IconKind::Shift), KeyboardAction::ToggleShift));
+            push_alpha_row(&mut keys, 1.75, 4, b"ZXCVBNM");
+            keys.push(KeySpec::sym(8.75, 4, 1.0, ",", "<", 0xBC));
+            keys.push(KeySpec::sym(9.75, 4, 1.0, ".", ">", 0xBE));
+            keys.push(KeySpec::sym(10.75, 4, 1.0, "/", "?", 0xBF));
+            keys.push(KeySpec::sym(11.75, 4, 1.0, "\\", "_", 0xE2));
+            keys.push(KeySpec::act(12.75, 4, 1.25, "", Some(IconKind::Shift), KeyboardAction::ToggleShift));
+            keys.push(KeySpec::icon_key(14.0, 4, 1.0, IconKind::ArrowUp, 0x26));
+            keys.push(KeySpec::mod_key(15.0, 4, 1.0, "End", 0x23));
+
+            keys.push(KeySpec::act(0.0, 5, 1.25, "Ctrl", None, KeyboardAction::ToggleCtrl));
+            keys.push(KeySpec::mod_key(1.25, 5, 1.0, "Win", 0x5B));
+            keys.push(KeySpec::act(2.25, 5, 1.0, "Alt", None, KeyboardAction::ToggleAlt));
+            keys.push(KeySpec::mod_key(3.25, 5, 1.25, "無変換", 0x1D));
+            keys.push(KeySpec::alpha(4.5, 5, 4.0, "Space", 0x20));
+            keys.push(KeySpec::mod_key(8.5, 5, 1.25, "変換", 0x1C));
+            keys.push(KeySpec::mod_key(9.75, 5, 1.25, "かな", 0xF2));
+            keys.push(KeySpec::act(11.0, 5, 1.0, "Alt", None, KeyboardAction::ToggleAlt));
+            keys.push(KeySpec::act(12.0, 5, 1.0, "Ctrl", None, KeyboardAction::ToggleCtrl));
+            keys.push(KeySpec::icon_key(13.0, 5, 1.0, IconKind::ArrowLeft, 0x25));
+            keys.push(KeySpec::icon_key(14.0, 5, 1.0, IconKind::ArrowDown, 0x28));
+            keys.push(KeySpec::icon_key(15.0, 5, 1.0, IconKind::ArrowRight, 0x27));
+        }
+    }
+
+    (16.0, keys)
+}
+
+fn build_full_size_specs(layout: KeyboardLayout) -> (f32, Vec<KeySpec>) {
+    let mut keys = Vec::with_capacity(116);
+
+    // Main block (0.0..15.0u)
+    keys.push(KeySpec::mod_key(0.0, 0, 1.5, "Esc", 0x1B));
+    push_f_keys(&mut keys, 2.0, 0, true);
+
+    match layout {
+        KeyboardLayout::Ansi => {
+            keys.push(KeySpec::sym(0.0, 1, 1.0, "`", "~", 0xC0));
+            push_number_keys(&mut keys, 1.0, 1, layout);
+            keys.push(KeySpec::sym(11.0, 1, 1.0, "-", "_", 0xBD));
+            keys.push(KeySpec::sym(12.0, 1, 1.0, "=", "+", 0xBB));
+            keys.push(KeySpec::icon_key(13.0, 1, 2.0, IconKind::Backspace, 0x08));
+
+            keys.push(KeySpec::mod_key(0.0, 2, 1.5, "Tab", 0x09));
+            push_alpha_row(&mut keys, 1.5, 2, b"QWERTYUIOP");
+            keys.push(KeySpec::sym(11.5, 2, 1.0, "[", "{", 0xDB));
+            keys.push(KeySpec::sym(12.5, 2, 1.0, "]", "}", 0xDD));
+            keys.push(KeySpec::sym(13.5, 2, 1.5, "\\", "|", 0xDC));
+
+            keys.push(KeySpec::mod_key(0.0, 3, 1.75, "Caps", 0x14));
+            push_alpha_row(&mut keys, 1.75, 3, b"ASDFGHJKL");
+            keys.push(KeySpec::sym(10.75, 3, 1.0, ";", ":", 0xBA));
+            keys.push(KeySpec::sym(11.75, 3, 1.0, "'", "\"", 0xDE));
+            keys.push(KeySpec::icon_label_key(12.75, 3, 2.25, IconKind::CornerDownLeft, "Enter", 0x0D));
+
+            keys.push(KeySpec::act(0.0, 4, 2.25, "Shift", Some(IconKind::Shift), KeyboardAction::ToggleShift));
+            push_alpha_row(&mut keys, 2.25, 4, b"ZXCVBNM");
+            keys.push(KeySpec::sym(9.25, 4, 1.0, ",", "<", 0xBC));
+            keys.push(KeySpec::sym(10.25, 4, 1.0, ".", ">", 0xBE));
+            keys.push(KeySpec::sym(11.25, 4, 1.0, "/", "?", 0xBF));
+            keys.push(KeySpec::act(12.25, 4, 2.75, "Shift", Some(IconKind::Shift), KeyboardAction::ToggleShift));
+
+            keys.push(KeySpec::act(0.0, 5, 1.25, "Ctrl", None, KeyboardAction::ToggleCtrl));
+            keys.push(KeySpec::mod_key(1.25, 5, 1.25, "Win", 0x5B));
+            keys.push(KeySpec::act(2.5, 5, 1.25, "Alt", None, KeyboardAction::ToggleAlt));
+            keys.push(KeySpec::alpha(3.75, 5, 6.25, "Space", 0x20));
+            keys.push(KeySpec::act(10.0, 5, 1.25, "Alt", None, KeyboardAction::ToggleAlt));
+            keys.push(KeySpec::mod_key(11.25, 5, 1.25, "Win", 0x5C));
+            keys.push(KeySpec::mod_key(12.5, 5, 1.25, "Menu", 0x5D));
+            keys.push(KeySpec::act(13.75, 5, 1.25, "Ctrl", None, KeyboardAction::ToggleCtrl));
+        }
+        KeyboardLayout::Jis => {
+            keys.push(KeySpec::mod_key(0.0, 1, 1.0, "半/全", 0xF3));
+            push_number_keys(&mut keys, 1.0, 1, layout);
+            keys.push(KeySpec::sym(11.0, 1, 1.0, "-", "=", 0xBD));
+            keys.push(KeySpec::sym(12.0, 1, 1.0, "^", "~", 0xDE));
+            keys.push(KeySpec::sym(13.0, 1, 1.0, "¥", "|", 0xDC));
+            keys.push(KeySpec::icon_key(14.0, 1, 1.0, IconKind::Backspace, 0x08));
+
+            keys.push(KeySpec::mod_key(0.0, 2, 1.5, "Tab", 0x09));
+            push_alpha_row(&mut keys, 1.5, 2, b"QWERTYUIOP");
+            keys.push(KeySpec::sym(11.5, 2, 1.0, "@", "`", 0xC0));
+            keys.push(KeySpec::sym(12.5, 2, 1.0, "[", "{", 0xDB));
+            keys.push(KeySpec::jis_enter(13.5, 1.5, 13.75, 1.25));
+
+            keys.push(KeySpec::mod_key(0.0, 3, 1.75, "英数", 0xF0));
+            push_alpha_row(&mut keys, 1.75, 3, b"ASDFGHJKL");
+            keys.push(KeySpec::sym(10.75, 3, 1.0, ";", "+", 0xBB));
+            keys.push(KeySpec::sym(11.75, 3, 1.0, ":", "*", 0xBA));
+            keys.push(KeySpec::sym(12.75, 3, 1.0, "]", "}", 0xDD));
+
+            keys.push(KeySpec::act(0.0, 4, 2.25, "Shift", Some(IconKind::Shift), KeyboardAction::ToggleShift));
+            push_alpha_row(&mut keys, 2.25, 4, b"ZXCVBNM");
+            keys.push(KeySpec::sym(9.25, 4, 1.0, ",", "<", 0xBC));
+            keys.push(KeySpec::sym(10.25, 4, 1.0, ".", ">", 0xBE));
+            keys.push(KeySpec::sym(11.25, 4, 1.0, "/", "?", 0xBF));
+            keys.push(KeySpec::sym(12.25, 4, 1.0, "\\", "_", 0xE2));
+            keys.push(KeySpec::act(13.25, 4, 1.75, "Shift", Some(IconKind::Shift), KeyboardAction::ToggleShift));
+
+            keys.push(KeySpec::act(0.0, 5, 1.25, "Ctrl", None, KeyboardAction::ToggleCtrl));
+            keys.push(KeySpec::mod_key(1.25, 5, 1.25, "Win", 0x5B));
+            keys.push(KeySpec::act(2.5, 5, 1.25, "Alt", None, KeyboardAction::ToggleAlt));
+            keys.push(KeySpec::mod_key(3.75, 5, 1.25, "無変換", 0x1D));
+            keys.push(KeySpec::alpha(5.0, 5, 4.25, "Space", 0x20));
+            keys.push(KeySpec::mod_key(9.25, 5, 1.25, "変換", 0x1C));
+            keys.push(KeySpec::mod_key(10.5, 5, 1.25, "かな", 0xF2));
+            keys.push(KeySpec::act(11.75, 5, 1.0, "Alt", None, KeyboardAction::ToggleAlt));
+            keys.push(KeySpec::mod_key(12.75, 5, 1.0, "Menu", 0x5D));
+            keys.push(KeySpec::act(13.75, 5, 1.25, "Ctrl", None, KeyboardAction::ToggleCtrl));
+        }
+    }
+
+    // Dedicated Navigation / Arrow cluster (15.4..18.4u)
+    let nav_x = 15.4;
+    keys.push(KeySpec::mod_key(nav_x, 0, 1.0, "PrtSc", 0x2C));
+    keys.push(KeySpec::mod_key(nav_x + 1.0, 0, 1.0, "ScrLk", 0x91));
+    keys.push(KeySpec::mod_key(nav_x + 2.0, 0, 1.0, "Pause", 0x13));
+
+    keys.push(KeySpec::mod_key(nav_x, 1, 1.0, "Ins", 0x2D));
+    keys.push(KeySpec::mod_key(nav_x + 1.0, 1, 1.0, "Home", 0x24));
+    keys.push(KeySpec::mod_key(nav_x + 2.0, 1, 1.0, "PgUp", 0x21));
+
+    keys.push(KeySpec::mod_key(nav_x, 2, 1.0, "Del", 0x2E));
+    keys.push(KeySpec::mod_key(nav_x + 1.0, 2, 1.0, "End", 0x23));
+    keys.push(KeySpec::mod_key(nav_x + 2.0, 2, 1.0, "PgDn", 0x22));
+
+    keys.push(KeySpec::icon_key(nav_x + 1.0, 4, 1.0, IconKind::ArrowUp, 0x26));
+    keys.push(KeySpec::icon_key(nav_x, 5, 1.0, IconKind::ArrowLeft, 0x25));
+    keys.push(KeySpec::icon_key(nav_x + 1.0, 5, 1.0, IconKind::ArrowDown, 0x28));
+    keys.push(KeySpec::icon_key(nav_x + 2.0, 5, 1.0, IconKind::ArrowRight, 0x27));
+
+    // Integrated Numpad (18.8..22.8u)
+    let np_x = 18.8;
+    keys.push(KeySpec::mod_key(np_x, 1, 1.0, "Num", 0x90));
+    keys.push(KeySpec::mod_key(np_x + 1.0, 1, 1.0, "/", 0x6F));
+    keys.push(KeySpec::mod_key(np_x + 2.0, 1, 1.0, "*", 0x6A));
+    keys.push(KeySpec::mod_key(np_x + 3.0, 1, 1.0, "-", 0x6D));
+
+    keys.push(KeySpec::alpha(np_x, 2, 1.0, "7", 0x67));
+    keys.push(KeySpec::alpha(np_x + 1.0, 2, 1.0, "8", 0x68));
+    keys.push(KeySpec::alpha(np_x + 2.0, 2, 1.0, "9", 0x69));
+    keys.push(KeySpec::tall(np_x + 3.0, 2, 1.0, 2, "+", None, 0x6B));
+
+    keys.push(KeySpec::alpha(np_x, 3, 1.0, "4", 0x64));
+    keys.push(KeySpec::alpha(np_x + 1.0, 3, 1.0, "5", 0x65));
+    keys.push(KeySpec::alpha(np_x + 2.0, 3, 1.0, "6", 0x66));
+
+    keys.push(KeySpec::alpha(np_x, 4, 1.0, "1", 0x61));
+    keys.push(KeySpec::alpha(np_x + 1.0, 4, 1.0, "2", 0x62));
+    keys.push(KeySpec::alpha(np_x + 2.0, 4, 1.0, "3", 0x63));
+    keys.push(KeySpec::tall(np_x + 3.0, 4, 1.0, 2, "", Some(IconKind::CornerDownLeft), 0x0D));
+
+    keys.push(KeySpec::alpha(np_x, 5, 2.0, "0", 0x60));
+    keys.push(KeySpec::alpha(np_x + 2.0, 5, 1.0, ".", 0x6E));
+
+    (22.8, keys)
+}
+
+fn voice_button_appearance(status: &VoiceStatus) -> (String, ButtonStyle) {
+    match status {
+        VoiceStatus::Disabled => ("Voice: Off (Opt-in via Dashboard)".into(), ButtonStyle::Subtle),
+        VoiceStatus::NeedsModel => ("Voice: Download Model in Dashboard".into(), ButtonStyle::Subtle),
+        VoiceStatus::Downloading { model, progress } => {
+            if *progress >= 0.0 {
+                (
+                    format!("Downloading {} {:.0}%", model.short_name(), progress * 100.0),
+                    ButtonStyle::Active,
+                )
+            } else {
+                (format!("Downloading {}...", model.short_name()), ButtonStyle::Active)
+            }
+        }
+        VoiceStatus::Idle { model } => (format!("Voice ({})", model.short_name()), ButtonStyle::Normal),
+        VoiceStatus::Listening => ("Listening — Tap to Transcribe".into(), ButtonStyle::Danger),
+        VoiceStatus::Transcribing => ("Transcribing...".into(), ButtonStyle::WarmActive),
+        VoiceStatus::Error(_) => ("Voice Error — Check Dashboard".into(), ButtonStyle::Danger),
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
 pub fn build_keyboard_buttons(
+    mode: KeyboardMode,
+    layout: KeyboardLayout,
     shift: bool,
     ctrl: bool,
     alt: bool,
     move_locked: bool,
-    ime: &ImeCandidateState,
+    numpad_open: bool,
+    voice_status: &VoiceStatus,
 ) -> Vec<UiButton<KeyboardAction>> {
-    let mut buttons = Vec::with_capacity(96);
+    let mut buttons = Vec::with_capacity(124);
 
-    buttons.push(UiButton::simple(
-        [0.015, 0.025, 0.078, 0.135],
-        if ime.is_open { "あ" } else { "あ/A" },
-        if ime.is_open {
-            ButtonStyle::Active
-        } else {
-            ButtonStyle::Normal
-        },
-        KeyboardAction::ToggleIme,
-    ));
+    let is_compact = mode == KeyboardMode::Compact;
+    let bar_y0 = 0.024;
+    let bar_y1 = 0.130;
 
-    if ime.is_open && (!ime.candidates.is_empty() || !ime.composition.is_empty()) {
-        let cand_count = ime.candidates.len().min(6);
-        let cand_area_x0 = 0.28;
-        let cand_area_x1 = 0.78;
-        if cand_count > 0 {
-            let gap = 0.006;
-            let cw = ((cand_area_x1 - cand_area_x0) - gap * (cand_count as f32 - 1.0))
-                / cand_count as f32;
-            for (i, cand) in ime.candidates.iter().take(6).enumerate() {
-                let x0 = cand_area_x0 + i as f32 * (cw + gap);
-                buttons.push(UiButton::simple(
-                    [x0, 0.025, x0 + cw, 0.135],
-                    format!("{}.{}", i + 1, cand),
-                    if ime.selected_index == i as u32 {
-                        ButtonStyle::Active
-                    } else {
-                        ButtonStyle::Subtle
-                    },
-                    KeyboardAction::SelectImeCandidate(i as u32),
-                ));
-            }
-        }
-        buttons.push(UiButton::simple(
-            [0.79, 0.025, 0.85, 0.135],
-            "確定",
-            ButtonStyle::Active,
-            KeyboardAction::CommitIme,
-        ));
-        buttons.push(UiButton::simple(
-            [0.856, 0.025, 0.896, 0.135],
-            "戻",
-            ButtonStyle::Subtle,
-            KeyboardAction::CancelIme,
-        ));
-    }
+    // Clean, quiet top bar: Voice status/trigger on left, compact utility icon cluster on right.
+    // Mode (Compact/Full) and Layout (ANSI/JIS) live in Settings / ALVR Dashboard.
+    let btn_w = if is_compact { 0.044 } else { 0.036 };
+    let gap = 0.006;
+    let close_x1 = 0.986;
+    let close_x0 = close_x1 - btn_w;
+    let lock_x1 = close_x0 - gap;
+    let lock_x0 = lock_x1 - btn_w;
+
+    let (paste_x1, numpad_rect) = if is_compact {
+        let np_x1 = lock_x0 - gap;
+        let np_x0 = np_x1 - btn_w;
+        (np_x0 - gap, Some([np_x0, bar_y0, np_x1, bar_y1]))
+    } else {
+        (lock_x0 - gap, None)
+    };
+    let paste_x0 = paste_x1 - btn_w;
+    let copy_x1 = paste_x0 - gap;
+    let copy_x0 = copy_x1 - btn_w;
+    let voice_x1 = copy_x0 - 0.010;
+
+    let (voice_label, voice_style) = voice_button_appearance(voice_status);
+    buttons.push(UiButton {
+        rect_uv: [0.014, bar_y0, voice_x1, bar_y1],
+        extra_rect_uv: None,
+        label: voice_label,
+        value_text: None,
+        icon: Some(IconKind::Mic),
+        style: voice_style,
+        slider_value: None,
+        action: KeyboardAction::ToggleVoice,
+    });
 
     buttons.push(UiButton::icon_btn(
-        [0.905, 0.025, 0.945, 0.135],
-        IconKind::Lock,
+        [copy_x0, bar_y0, copy_x1, bar_y1],
+        IconKind::Copy,
+        ButtonStyle::Normal,
+        KeyboardAction::ShortcutCopy,
+    ));
+    buttons.push(UiButton::icon_btn(
+        [paste_x0, bar_y0, paste_x1, bar_y1],
+        IconKind::Paste,
+        ButtonStyle::Normal,
+        KeyboardAction::ShortcutPaste,
+    ));
+    if let Some(np_rect) = numpad_rect {
+        buttons.push(UiButton::icon_btn(
+            np_rect,
+            IconKind::Numpad,
+            if numpad_open {
+                ButtonStyle::Active
+            } else {
+                ButtonStyle::Normal
+            },
+            KeyboardAction::ToggleNumpad,
+        ));
+    }
+    buttons.push(UiButton::icon_btn(
+        [lock_x0, bar_y0, lock_x1, bar_y1],
+        if move_locked {
+            IconKind::Lock
+        } else {
+            IconKind::Unlock
+        },
         if move_locked {
             ButtonStyle::Active
         } else {
@@ -1272,229 +1789,377 @@ pub fn build_keyboard_buttons(
         KeyboardAction::ToggleMoveLock,
     ));
     buttons.push(UiButton::icon_btn(
-        [0.950, 0.025, 0.986, 0.135],
+        [close_x0, bar_y0, close_x1, bar_y1],
         IconKind::Close,
         ButtonStyle::Danger,
         KeyboardAction::Close,
     ));
 
-    let rows: [&[(&str, f32, KeyboardAction)]; 6] = [
-        &[
-            ("Esc", 1.25, KeyboardAction::VirtualKey(0x1B)),
-            ("F1", 1.0, KeyboardAction::VirtualKey(0x70)),
-            ("F2", 1.0, KeyboardAction::VirtualKey(0x71)),
-            ("F3", 1.0, KeyboardAction::VirtualKey(0x72)),
-            ("F4", 1.0, KeyboardAction::VirtualKey(0x73)),
-            ("F5", 1.0, KeyboardAction::VirtualKey(0x74)),
-            ("F6", 1.0, KeyboardAction::VirtualKey(0x75)),
-            ("F7", 1.0, KeyboardAction::VirtualKey(0x76)),
-            ("F8", 1.0, KeyboardAction::VirtualKey(0x77)),
-            ("F9", 1.0, KeyboardAction::VirtualKey(0x78)),
-            ("F10", 1.0, KeyboardAction::VirtualKey(0x79)),
-            ("F11", 1.0, KeyboardAction::VirtualKey(0x7A)),
-            ("F12", 1.0, KeyboardAction::VirtualKey(0x7B)),
-            ("Prt", 1.15, KeyboardAction::VirtualKey(0x2C)),
-            ("Ins", 1.15, KeyboardAction::VirtualKey(0x2D)),
-        ],
-        &[
-            ("`", 1.0, KeyboardAction::VirtualKey(0xC0)),
-            ("1", 1.0, KeyboardAction::VirtualKey(b'1' as u16)),
-            ("2", 1.0, KeyboardAction::VirtualKey(b'2' as u16)),
-            ("3", 1.0, KeyboardAction::VirtualKey(b'3' as u16)),
-            ("4", 1.0, KeyboardAction::VirtualKey(b'4' as u16)),
-            ("5", 1.0, KeyboardAction::VirtualKey(b'5' as u16)),
-            ("6", 1.0, KeyboardAction::VirtualKey(b'6' as u16)),
-            ("7", 1.0, KeyboardAction::VirtualKey(b'7' as u16)),
-            ("8", 1.0, KeyboardAction::VirtualKey(b'8' as u16)),
-            ("9", 1.0, KeyboardAction::VirtualKey(b'9' as u16)),
-            ("0", 1.0, KeyboardAction::VirtualKey(b'0' as u16)),
-            ("-", 1.0, KeyboardAction::VirtualKey(0xBD)),
-            ("=", 1.0, KeyboardAction::VirtualKey(0xBB)),
-            ("Bksp", 1.85, KeyboardAction::VirtualKey(0x08)),
-            ("<", 0.95, KeyboardAction::VirtualKey(0x25)),
-            ("Del", 1.15, KeyboardAction::VirtualKey(0x2E)),
-        ],
-        &[
-            ("Tab", 1.45, KeyboardAction::VirtualKey(0x09)),
-            ("Q", 1.0, KeyboardAction::VirtualKey(b'Q' as u16)),
-            ("W", 1.0, KeyboardAction::VirtualKey(b'W' as u16)),
-            ("E", 1.0, KeyboardAction::VirtualKey(b'E' as u16)),
-            ("R", 1.0, KeyboardAction::VirtualKey(b'R' as u16)),
-            ("T", 1.0, KeyboardAction::VirtualKey(b'T' as u16)),
-            ("Y", 1.0, KeyboardAction::VirtualKey(b'Y' as u16)),
-            ("U", 1.0, KeyboardAction::VirtualKey(b'U' as u16)),
-            ("I", 1.0, KeyboardAction::VirtualKey(b'I' as u16)),
-            ("O", 1.0, KeyboardAction::VirtualKey(b'O' as u16)),
-            ("P", 1.0, KeyboardAction::VirtualKey(b'P' as u16)),
-            ("[", 1.0, KeyboardAction::VirtualKey(0xDB)),
-            ("]", 1.0, KeyboardAction::VirtualKey(0xDD)),
-            ("\\", 1.40, KeyboardAction::VirtualKey(0xDC)),
-            (">", 0.95, KeyboardAction::VirtualKey(0x27)),
-            ("Home", 1.15, KeyboardAction::VirtualKey(0x24)),
-        ],
-        &[
-            ("Caps", 1.65, KeyboardAction::VirtualKey(0x14)),
-            ("A", 1.0, KeyboardAction::VirtualKey(b'A' as u16)),
-            ("S", 1.0, KeyboardAction::VirtualKey(b'S' as u16)),
-            ("D", 1.0, KeyboardAction::VirtualKey(b'D' as u16)),
-            ("F", 1.0, KeyboardAction::VirtualKey(b'F' as u16)),
-            ("G", 1.0, KeyboardAction::VirtualKey(b'G' as u16)),
-            ("H", 1.0, KeyboardAction::VirtualKey(b'H' as u16)),
-            ("J", 1.0, KeyboardAction::VirtualKey(b'J' as u16)),
-            ("K", 1.0, KeyboardAction::VirtualKey(b'K' as u16)),
-            ("L", 1.0, KeyboardAction::VirtualKey(b'L' as u16)),
-            (";", 1.0, KeyboardAction::VirtualKey(0xBA)),
-            ("'", 1.0, KeyboardAction::VirtualKey(0xDE)),
-            ("Enter", 2.20, KeyboardAction::VirtualKey(0x0D)),
-            ("^", 0.95, KeyboardAction::VirtualKey(0x26)),
-            ("PgUp", 1.15, KeyboardAction::VirtualKey(0x21)),
-        ],
-        &[
-            ("Shift", 2.15, KeyboardAction::ToggleShift),
-            ("Z", 1.0, KeyboardAction::VirtualKey(b'Z' as u16)),
-            ("X", 1.0, KeyboardAction::VirtualKey(b'X' as u16)),
-            ("C", 1.0, KeyboardAction::VirtualKey(b'C' as u16)),
-            ("V", 1.0, KeyboardAction::VirtualKey(b'V' as u16)),
-            ("B", 1.0, KeyboardAction::VirtualKey(b'B' as u16)),
-            ("N", 1.0, KeyboardAction::VirtualKey(b'N' as u16)),
-            ("M", 1.0, KeyboardAction::VirtualKey(b'M' as u16)),
-            (",", 1.0, KeyboardAction::VirtualKey(0xBC)),
-            (".", 1.0, KeyboardAction::VirtualKey(0xBE)),
-            ("/", 1.0, KeyboardAction::VirtualKey(0xBF)),
-            ("Shift", 2.70, KeyboardAction::ToggleShift),
-            ("v", 0.95, KeyboardAction::VirtualKey(0x28)),
-            ("PgDn", 1.15, KeyboardAction::VirtualKey(0x22)),
-        ],
-        &[
-            ("Ctrl", 1.35, KeyboardAction::ToggleCtrl),
-            ("Win", 1.20, KeyboardAction::VirtualKey(0x5B)),
-            ("Alt", 1.25, KeyboardAction::ToggleAlt),
-            ("Space", 6.90, KeyboardAction::VirtualKey(0x20)),
-            ("Alt", 1.25, KeyboardAction::ToggleAlt),
-            ("Ctrl", 1.45, KeyboardAction::ToggleCtrl),
-            ("Copy", 1.05, KeyboardAction::ShortcutCopy),
-            ("Paste", 1.15, KeyboardAction::ShortcutPaste),
-        ],
-    ];
+    let (total_u, specs) = match mode {
+        KeyboardMode::Compact => build_compact_specs(layout),
+        KeyboardMode::FullSize => build_full_size_specs(layout),
+    };
 
-    let pad_x = 0.015;
-    let gap_x = 0.0045;
-    let row_h = 0.118;
-    let row_gap = 0.012;
-    let start_y = 0.18;
+    let pad_x = 0.014;
+    let usable_w = 1.0 - pad_x * 2.0;
+    let unit_w = usable_w / total_u;
+    let half_gap_x = (unit_w * 0.055).min(0.0024);
 
-    for (r_idx, row) in rows.iter().enumerate() {
-        let total_w: f32 = row.iter().map(|k| k.1).sum();
-        let usable = 1.0 - pad_x * 2.0 - gap_x * (row.len() as f32 - 1.0);
-        let y0 = start_y + r_idx as f32 * (row_h + row_gap);
-        let y1 = y0 + row_h;
-        let mut cursor = pad_x;
+    let start_y = 0.178;
+    let row_step = 0.132;
+    let row_h = 0.120;
 
-        for (label, weight, action) in *row {
-            let kw = usable * (*weight / total_w);
-            let style = match action {
-                KeyboardAction::ToggleShift if shift => ButtonStyle::Active,
-                KeyboardAction::ToggleCtrl if ctrl => ButtonStyle::Active,
-                KeyboardAction::ToggleAlt if alt => ButtonStyle::Active,
-                _ => ButtonStyle::Normal,
-            };
-            let display_label = if !shift && label.len() == 1 && label.chars().all(|c| c.is_ascii_uppercase()) {
-                label.to_ascii_lowercase()
+    for spec in specs {
+        let x0 = pad_x + spec.col_u * unit_w + half_gap_x;
+        let x1 = pad_x + (spec.col_u + spec.w_u) * unit_w - half_gap_x;
+        let y0 = start_y + spec.row as f32 * row_step;
+        let y1 = y0 + row_h + (spec.h_rows.saturating_sub(1) as f32) * row_step;
+
+        let style = match spec.action {
+            KeyboardAction::ToggleShift if shift => ButtonStyle::Active,
+            KeyboardAction::ToggleCtrl if ctrl => ButtonStyle::Active,
+            KeyboardAction::ToggleAlt if alt => ButtonStyle::Active,
+            KeyboardAction::VirtualKey(0x0D) => ButtonStyle::KeyPrimary,
+            _ if spec.is_alpha => ButtonStyle::KeyAlpha,
+            _ => ButtonStyle::KeyMod,
+        };
+
+        let display_label = if shift {
+            if let Some(sl) = spec.shift_label {
+                sl.to_owned()
             } else {
-                (*label).to_owned()
-            };
-            let icon = match action {
-                KeyboardAction::ShortcutCopy => Some(IconKind::Copy),
-                KeyboardAction::ShortcutPaste => Some(IconKind::Paste),
-                _ => None,
-            };
-            buttons.push(UiButton {
-                rect_uv: [cursor, y0, cursor + kw, y1],
-                label: if icon.is_some() { String::new() } else { display_label },
-                value_text: None,
-                icon,
-                style,
-                slider_value: None,
-                action: action.clone(),
-            });
-            cursor += kw + gap_x;
-        }
+                spec.label.to_owned()
+            }
+        } else {
+            spec.label.to_owned()
+        };
+
+        let extra_rect_uv = spec.l_stem.map(|(sc, sr, sw)| {
+            let sx0 = pad_x + sc * unit_w + half_gap_x;
+            let sx1 = pad_x + (sc + sw) * unit_w - half_gap_x;
+            let sy0 = start_y + sr as f32 * row_step;
+            let sy1 = sy0 + row_h;
+            [sx0, sy0, sx1, sy1]
+        });
+
+        buttons.push(UiButton {
+            rect_uv: [x0, y0, x1, y1],
+            extra_rect_uv,
+            label: display_label,
+            value_text: None,
+            icon: spec.icon,
+            style,
+            slider_value: None,
+            action: spec.action,
+        });
     }
 
     buttons
 }
 
-pub fn render_keyboard(
-    ime: &ImeCandidateState,
-    buttons: &[UiButton<KeyboardAction>],
-    hovered_idx: Option<usize>,
-) -> Vec<u8> {
-    let mut canvas = UiCanvas::new(KEYBOARD_TEX_W, KEYBOARD_TEX_H);
-    let w = KEYBOARD_TEX_W as f32;
-    let h = KEYBOARD_TEX_H as f32;
-
-    canvas.fill_rounded_rect(5.0, 4.0, w - 10.0, 0.142 * h, 14.0, Rgba::PANEL_BG);
-    canvas.stroke_rounded_rect(5.0, 4.0, w - 10.0, 0.142 * h, 14.0, 1.3, Rgba::PANEL_BORDER);
-
-    let deck_y = 0.16 * h;
-    canvas.fill_rounded_rect(5.0, deck_y, w - 10.0, h - deck_y - 4.0, 16.0, Rgba::PANEL_BG);
-    canvas.stroke_rounded_rect(5.0, deck_y, w - 10.0, h - deck_y - 4.0, 16.0, 1.3, Rgba::PANEL_BORDER);
-
-    let comp_x = 0.088 * w;
-    let comp_w = if ime.is_open && (!ime.candidates.is_empty() || !ime.composition.is_empty()) {
-        0.185 * w
+/// Draws a single keyboard button (used by both full renders and O(1) incremental hover patches).
+pub fn draw_keyboard_button(
+    canvas: &mut UiCanvas,
+    btn: &UiButton<KeyboardAction>,
+    hovered: bool,
+) {
+    let w = canvas.width as f32;
+    let h = canvas.height as f32;
+    let x = btn.rect_uv[0] * w;
+    let y = btn.rect_uv[1] * h;
+    let bw = (btn.rect_uv[2] - btn.rect_uv[0]) * w;
+    let bh = (btn.rect_uv[3] - btn.rect_uv[1]) * h;
+    let (bg, border, fg) = button_colors(btn.style, hovered);
+    let border_w = if !hovered && matches!(btn.style, ButtonStyle::KeyAlpha | ButtonStyle::KeyMod) {
+        1.0
     } else {
-        0.808 * w
+        1.5
     };
-    canvas.fill_rounded_rect(comp_x, 0.025 * h, comp_w, 0.11 * h, 10.0, Rgba::CARD_BG);
-    let comp_text = if ime.is_open && !ime.composition.is_empty() {
-        ime.composition.as_str()
-    } else if ime.is_open {
-        "日本語 IME ON"
-    } else {
-        "Hold Grip to reposition  •  あ/A toggles Japanese IME"
-    };
-    canvas.draw_text(
-        comp_text,
-        comp_x + 14.0,
-        0.048 * h,
-        comp_w - 24.0,
-        19.0,
-        if ime.is_open {
-            Rgba::ACCENT
-        } else {
-            Rgba::TEXT_MUTED
-        },
-        false,
-    );
 
-    for (idx, btn) in buttons.iter().enumerate() {
-        let x = btn.rect_uv[0] * w;
-        let y = btn.rect_uv[1] * h;
-        let bw = (btn.rect_uv[2] - btn.rect_uv[0]) * w;
-        let bh = (btn.rect_uv[3] - btn.rect_uv[1]) * h;
-        let hovered = hovered_idx == Some(idx);
-        let (bg, border, fg) = button_colors(btn.style, hovered);
-
-        canvas.fill_rounded_rect(x, y, bw, bh, 8.0, bg);
-        if let Some(b) = border {
-            canvas.stroke_rounded_rect(x, y, bw, bh, 8.0, 1.5, b);
-        }
-
+    if let Some(extra) = btn.extra_rect_uv {
+        let bx = extra[0] * w;
+        let by = extra[1] * h;
+        let bbw = (extra[2] - extra[0]) * w;
+        let bbh = (extra[3] - extra[1]) * h;
+        canvas.draw_l_shaped_key(
+            [x, y, bw, bh],
+            [bx, by, bbw, bbh],
+            8.0,
+            bg,
+            border.map(|b| (border_w, b)),
+        );
+        let stem_h = (by + bbh) - y;
         if let Some(icon) = btn.icon {
-            canvas.draw_icon(icon, x + bw * 0.5, y + bh * 0.5, 19.0, fg);
+            canvas.draw_icon(icon, bx + bbw * 0.5, y + stem_h * 0.5, 22.0, fg);
         } else {
-            let font_size = if btn.label.len() > 3 { 17.0 } else { 20.0 };
-            canvas.draw_text(
+            canvas.draw_text_in_rect(
                 &btn.label,
-                x + 3.0,
-                y + (bh - font_size) * 0.40,
-                (bw - 6.0).max(10.0),
-                font_size,
-                Rgba::TEXT_PRIMARY,
+                bx + 2.0,
+                y,
+                (bbw - 4.0).max(8.0),
+                stem_h,
+                15.0,
+                FontWeight::Medium,
+                fg,
                 true,
             );
         }
+        return;
+    }
+
+    canvas.fill_rounded_rect(x, y, bw, bh, 8.0, bg);
+    if let Some(b) = border {
+        canvas.stroke_rounded_rect(x, y, bw, bh, 8.0, border_w, b);
+    }
+
+    let is_top_bar_voice = matches!(btn.action, KeyboardAction::ToggleVoice);
+    match (btn.icon, btn.label.is_empty()) {
+        (Some(icon), true) => {
+            let icon_sz = if matches!(icon, IconKind::Backspace | IconKind::CornerDownLeft) {
+                20.0
+            } else {
+                18.5
+            };
+            canvas.draw_icon(icon, x + bw * 0.5, y + bh * 0.5, icon_sz, fg);
+        }
+        (Some(icon), false) if is_top_bar_voice => {
+            canvas.draw_icon(icon, x + 20.0, y + bh * 0.5, 17.0, fg);
+            canvas.draw_text_in_rect(
+                &btn.label,
+                x + 38.0,
+                y,
+                (bw - 48.0).max(16.0),
+                bh,
+                14.5,
+                FontWeight::Medium,
+                if matches!(btn.style, ButtonStyle::Subtle) { Rgba::TEXT_MUTED } else { Rgba::TEXT_PRIMARY },
+                false,
+            );
+        }
+        (Some(icon), false) => {
+            // Centered [icon + gap + label] keycap (e.g. Enter, wide Shift)
+            let icon_sz = 16.0;
+            let gap = 6.0;
+            let fs = 14.5;
+            let weight = if btn.style == ButtonStyle::KeyPrimary {
+                FontWeight::SemiBold
+            } else {
+                FontWeight::Medium
+            };
+            let tw = canvas.measure_text_width_weighted(&btn.label, fs, weight);
+            let group_w = icon_sz + gap + tw;
+            let gx = x + ((bw - group_w) * 0.5).max(6.0);
+            canvas.draw_icon(icon, gx + icon_sz * 0.5, y + bh * 0.5, icon_sz, fg);
+            canvas.draw_text_in_rect(
+                &btn.label,
+                gx + icon_sz + gap,
+                y,
+                (bw - icon_sz - gap - 8.0).max(12.0),
+                bh,
+                fs,
+                weight,
+                fg,
+                false,
+            );
+        }
+        (None, _) => {
+            let is_space = btn.action == KeyboardAction::VirtualKey(0x20);
+            let char_count = btn.label.chars().count();
+            let (font_size, weight, text_col) = if is_space {
+                (13.5, FontWeight::Regular, Rgba::TEXT_MUTED)
+            } else if btn.style == ButtonStyle::KeyAlpha {
+                let fs = if char_count == 1 { 19.5 } else { 15.0 };
+                (fs, FontWeight::Medium, fg)
+            } else {
+                let fs = if char_count >= 5 {
+                    12.5
+                } else if char_count >= 3 {
+                    13.5
+                } else {
+                    15.0
+                };
+                (fs, FontWeight::Medium, fg)
+            };
+            canvas.draw_text_in_rect(
+                &btn.label,
+                x + 2.0,
+                y,
+                (bw - 4.0).max(8.0),
+                bh,
+                font_size,
+                weight,
+                text_col,
+                true,
+            );
+        }
+    }
+}
+
+pub fn render_keyboard(
+    mode: KeyboardMode,
+    buttons: &[UiButton<KeyboardAction>],
+    hovered_idx: Option<usize>,
+) -> Vec<u8> {
+    let tex = keyboard_tex_size(mode);
+    let mut canvas = UiCanvas::new(tex.x, tex.y);
+    let w = tex.x as f32;
+    let h = tex.y as f32;
+
+    canvas.fill_rounded_rect(5.0, 4.0, w - 10.0, 0.140 * h, 14.0, Rgba::PANEL_BG);
+    canvas.stroke_rounded_rect(5.0, 4.0, w - 10.0, 0.140 * h, 14.0, 1.3, Rgba::PANEL_BORDER);
+
+    let deck_y = 0.158 * h;
+    canvas.fill_rounded_rect(5.0, deck_y, w - 10.0, h - deck_y - 4.0, 16.0, Rgba::PANEL_BG);
+    canvas.stroke_rounded_rect(5.0, deck_y, w - 10.0, h - deck_y - 4.0, 16.0, 1.3, Rgba::PANEL_BORDER);
+
+    for (idx, btn) in buttons.iter().enumerate() {
+        draw_keyboard_button(&mut canvas, btn, hovered_idx == Some(idx));
+    }
+
+    canvas.pixels
+}
+
+// ---------------------------------------------------------------------------
+// 6b. Standalone Floating Numpad Overlay (companion for Compact 75% Keyboard)
+// ---------------------------------------------------------------------------
+
+pub fn build_numpad_buttons(move_locked: bool) -> Vec<UiButton<NumpadAction>> {
+    let mut buttons = Vec::with_capacity(20);
+
+    buttons.push(UiButton::icon_btn(
+        [0.64, 0.028, 0.79, 0.132],
+        if move_locked {
+            IconKind::Lock
+        } else {
+            IconKind::Unlock
+        },
+        if move_locked {
+            ButtonStyle::Active
+        } else {
+            ButtonStyle::Normal
+        },
+        NumpadAction::ToggleMoveLock,
+    ));
+    buttons.push(UiButton::icon_btn(
+        [0.82, 0.028, 0.96, 0.132],
+        IconKind::Close,
+        ButtonStyle::Danger,
+        NumpadAction::Close,
+    ));
+
+    let pad_x = 0.04;
+    let unit_w = (1.0 - pad_x * 2.0) / 4.0;
+    let half_gap_x = 0.010;
+    let start_y = 0.175;
+    let row_step = 0.160;
+    let row_h = 0.144;
+
+    let specs: [(f32, usize, f32, usize, &str, Option<IconKind>, u16, ButtonStyle); 17] = [
+        (0.0, 0, 1.0, 1, "Num", None, 0x90, ButtonStyle::KeyMod),
+        (1.0, 0, 1.0, 1, "/", None, 0x6F, ButtonStyle::KeyMod),
+        (2.0, 0, 1.0, 1, "*", None, 0x6A, ButtonStyle::KeyMod),
+        (3.0, 0, 1.0, 1, "-", None, 0x6D, ButtonStyle::KeyMod),
+        (0.0, 1, 1.0, 1, "7", None, 0x67, ButtonStyle::KeyAlpha),
+        (1.0, 1, 1.0, 1, "8", None, 0x68, ButtonStyle::KeyAlpha),
+        (2.0, 1, 1.0, 1, "9", None, 0x69, ButtonStyle::KeyAlpha),
+        (3.0, 1, 1.0, 2, "+", None, 0x6B, ButtonStyle::KeyMod),
+        (0.0, 2, 1.0, 1, "4", None, 0x64, ButtonStyle::KeyAlpha),
+        (1.0, 2, 1.0, 1, "5", None, 0x65, ButtonStyle::KeyAlpha),
+        (2.0, 2, 1.0, 1, "6", None, 0x66, ButtonStyle::KeyAlpha),
+        (0.0, 3, 1.0, 1, "1", None, 0x61, ButtonStyle::KeyAlpha),
+        (1.0, 3, 1.0, 1, "2", None, 0x62, ButtonStyle::KeyAlpha),
+        (2.0, 3, 1.0, 1, "3", None, 0x63, ButtonStyle::KeyAlpha),
+        (3.0, 3, 1.0, 2, "", Some(IconKind::CornerDownLeft), 0x0D, ButtonStyle::KeyPrimary),
+        (0.0, 4, 2.0, 1, "0", None, 0x60, ButtonStyle::KeyAlpha),
+        (2.0, 4, 1.0, 1, ".", None, 0x6E, ButtonStyle::KeyAlpha),
+    ];
+
+    for (col, row, w_u, h_rows, label, icon, vk, style) in specs {
+        let x0 = pad_x + col * unit_w + half_gap_x;
+        let x1 = pad_x + (col + w_u) * unit_w - half_gap_x;
+        let y0 = start_y + row as f32 * row_step;
+        let y1 = y0 + row_h + (h_rows.saturating_sub(1) as f32) * row_step;
+        buttons.push(UiButton {
+            rect_uv: [x0, y0, x1, y1],
+            extra_rect_uv: None,
+            label: label.into(),
+            value_text: None,
+            icon,
+            style,
+            slider_value: None,
+            action: NumpadAction::VirtualKey(vk),
+        });
+    }
+
+    buttons
+}
+
+pub fn draw_numpad_button(canvas: &mut UiCanvas, btn: &UiButton<NumpadAction>, hovered: bool) {
+    let w = canvas.width as f32;
+    let h = canvas.height as f32;
+    let x = btn.rect_uv[0] * w;
+    let y = btn.rect_uv[1] * h;
+    let bw = (btn.rect_uv[2] - btn.rect_uv[0]) * w;
+    let bh = (btn.rect_uv[3] - btn.rect_uv[1]) * h;
+    let (bg, border, fg) = button_colors(btn.style, hovered);
+    let border_w = if !hovered && matches!(btn.style, ButtonStyle::KeyAlpha | ButtonStyle::KeyMod) {
+        1.0
+    } else {
+        1.5
+    };
+
+    canvas.fill_rounded_rect(x, y, bw, bh, 9.0, bg);
+    if let Some(b) = border {
+        canvas.stroke_rounded_rect(x, y, bw, bh, 9.0, border_w, b);
+    }
+    if let Some(icon) = btn.icon {
+        let sz = if icon == IconKind::CornerDownLeft { 21.0 } else { 17.5 };
+        canvas.draw_icon(icon, x + bw * 0.5, y + bh * 0.5, sz, fg);
+    } else {
+        let (fs, weight) = if btn.label.len() > 2 {
+            (14.5, FontWeight::Medium)
+        } else if btn.style == ButtonStyle::KeyAlpha {
+            (21.5, FontWeight::Medium)
+        } else {
+            (19.0, FontWeight::Medium)
+        };
+        canvas.draw_text_in_rect(
+            &btn.label,
+            x + 2.0,
+            y,
+            (bw - 4.0).max(8.0),
+            bh,
+            fs,
+            weight,
+            fg,
+            true,
+        );
+    }
+}
+
+pub fn render_numpad(buttons: &[UiButton<NumpadAction>], hovered_idx: Option<usize>) -> Vec<u8> {
+    let mut canvas = UiCanvas::new(NUMPAD_TEX_W, NUMPAD_TEX_H);
+    let w = NUMPAD_TEX_W as f32;
+    let h = NUMPAD_TEX_H as f32;
+
+    canvas.fill_rounded_rect(3.0, 3.0, w - 6.0, h - 6.0, 18.0, Rgba::PANEL_BG);
+    canvas.stroke_rounded_rect(3.0, 3.0, w - 6.0, h - 6.0, 18.0, 1.3, Rgba::PANEL_BORDER);
+    canvas.draw_icon(IconKind::Numpad, 26.0, 0.080 * h, 18.0, Rgba::ACCENT);
+    canvas.draw_text_in_rect(
+        "NUMPAD",
+        44.0,
+        0.028 * h,
+        140.0,
+        0.104 * h,
+        15.5,
+        FontWeight::SemiBold,
+        Rgba::TEXT_PRIMARY,
+        false,
+    );
+    canvas.draw_line(14.0, 0.152 * h, w - 14.0, 0.152 * h, 1.0, Rgba::PANEL_BORDER);
+
+    for (idx, btn) in buttons.iter().enumerate() {
+        draw_numpad_button(&mut canvas, btn, hovered_idx == Some(idx));
     }
 
     canvas.pixels
@@ -1508,6 +2173,7 @@ pub fn build_metrics_buttons(pinned: bool) -> Vec<UiButton<MetricsAction>> {
     vec![
         UiButton {
             rect_uv: [0.71, 0.04, 0.87, 0.13],
+            extra_rect_uv: None,
             label: "Pin".into(),
             value_text: None,
             icon: Some(IconKind::Pin),
@@ -1541,7 +2207,7 @@ fn draw_sparkline(
     color: Rgba,
 ) {
     canvas.fill_rounded_rect(x, y, w, h, 12.0, Rgba::CARD_BG);
-    canvas.draw_text(title, x + 12.0, y + 8.0, w - 90.0, 14.0, Rgba::TEXT_MUTED, false);
+    canvas.draw_text_weighted(title, x + 12.0, y + 8.0, w - 90.0, 12.5, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
 
     let latest = samples.last().copied().unwrap_or(0.0);
     let max_val = samples
@@ -1550,8 +2216,8 @@ fn draw_sparkline(
         .fold(min_bound, f32::max)
         .max(min_bound);
     let val_txt = format!("{latest:.1}{unit}");
-    let vw = canvas.measure_text_width(&val_txt, 15.0);
-    canvas.draw_text(&val_txt, x + w - vw - 12.0, y + 7.0, vw + 4.0, 15.0, color, false);
+    let vw = canvas.measure_text_width_weighted(&val_txt, 14.0, FontWeight::SemiBold);
+    canvas.draw_text_weighted(&val_txt, x + w - vw - 12.0, y + 7.0, vw + 4.0, 14.0, FontWeight::SemiBold, color, false);
 
     let gx0 = x + 12.0;
     let gy0 = y + 32.0;
@@ -1592,8 +2258,8 @@ pub fn render_metrics_panel(
     canvas.stroke_rounded_rect(3.0, 3.0, w - 6.0, h - 6.0, 20.0, 1.3, Rgba::PANEL_BORDER);
 
     // Header
-    canvas.draw_icon(IconKind::Chart, 32.0, 36.0, 20.0, Rgba::ACCENT);
-    canvas.draw_text("ALVR TELEMETRY", 52.0, 25.0, 260.0, 20.0, Rgba::TEXT_PRIMARY, false);
+    canvas.draw_icon(IconKind::Chart, 32.0, 0.085 * h, 20.0, Rgba::ACCENT);
+    canvas.draw_text_in_rect("ALVR TELEMETRY", 52.0, 0.04 * h, 260.0, 0.09 * h, 18.5, FontWeight::SemiBold, Rgba::TEXT_PRIMARY, false);
 
     for (idx, btn) in buttons.iter().enumerate() {
         let x = btn.rect_uv[0] * w;
@@ -1611,7 +2277,7 @@ pub fn render_metrics_panel(
                 canvas.draw_icon(icon, x + bw * 0.5, y + bh * 0.5, 18.0, fg);
             } else {
                 canvas.draw_icon(icon, x + 22.0, y + bh * 0.5, 16.0, fg);
-                canvas.draw_text(&btn.label, x + 36.0, y + (bh - 16.0) * 0.40, bw - 42.0, 16.0, Rgba::TEXT_PRIMARY, false);
+                canvas.draw_text_in_rect(&btn.label, x + 36.0, y, bw - 42.0, bh, 15.5, FontWeight::Medium, Rgba::TEXT_PRIMARY, false);
             }
         }
     }
@@ -1658,8 +2324,8 @@ pub fn render_metrics_panel(
     ];
     for (kx, kw, label, val, col) in kpis {
         canvas.fill_rounded_rect(kx, kpi_y, kw, kpi_h, 12.0, Rgba::CARD_BG);
-        canvas.draw_text(label, kx + 12.0, kpi_y + 10.0, kw - 24.0, 13.0, Rgba::TEXT_MUTED, false);
-        canvas.draw_text(&val, kx + 12.0, kpi_y + 36.0, kw - 24.0, 26.0, col, false);
+        canvas.draw_text_weighted(label, kx + 12.0, kpi_y + 11.0, kw - 24.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
+        canvas.draw_text_weighted(&val, kx + 12.0, kpi_y + 36.0, kw - 24.0, 24.5, FontWeight::SemiBold, col, false);
     }
 
     // Middle Stacked Pipeline Latency Bar
@@ -1668,18 +2334,19 @@ pub fn render_metrics_panel(
     let bx = 0.035 * w;
     let bw = 0.93 * w;
     canvas.fill_rounded_rect(bx, bar_card_y, bw, bar_card_h, 12.0, Rgba::CARD_BG);
-    canvas.draw_text(
+    canvas.draw_text_weighted(
         "PIPELINE BREAKDOWN",
         bx + 14.0,
         bar_card_y + 9.0,
         240.0,
-        13.0,
+        12.0,
+        FontWeight::SemiBold,
         Rgba::TEXT_MUTED,
         false,
     );
     let pkt_txt = format!("{} pkt/s  •  Throughput {:.0} Mbps", latest.video_packets_per_sec, latest.throughput_mbps);
-    let pw = canvas.measure_text_width(&pkt_txt, 13.0);
-    canvas.draw_text(&pkt_txt, bx + bw - pw - 14.0, bar_card_y + 9.0, pw + 4.0, 13.0, Rgba::TEXT_MUTED, false);
+    let pw = canvas.measure_text_width_weighted(&pkt_txt, 12.5, FontWeight::Regular);
+    canvas.draw_text_weighted(&pkt_txt, bx + bw - pw - 14.0, bar_card_y + 9.0, pw + 4.0, 12.5, FontWeight::Regular, Rgba::TEXT_MUTED, false);
 
     let segs = [
         ("Game", latest.game_latency_ms.max(0.0), Rgba::ACCENT),
@@ -1703,13 +2370,13 @@ pub fn render_metrics_panel(
     }
 
     // Legend under stacked bar
-    let leg_y = bar_card_y + 54.0;
+    let leg_y = bar_card_y + 52.0;
     let col_w = track_w / 5.0;
     for (i, (name, ms, col)) in segs.iter().enumerate() {
         let lx = track_x + i as f32 * col_w;
-        canvas.fill_circle(lx + 5.0, leg_y + 9.0, 4.5, *col);
+        canvas.fill_circle(lx + 5.0, leg_y + 10.0, 4.2, *col);
         let txt = format!("{name} {ms:.1}");
-        canvas.draw_text(&txt, lx + 14.0, leg_y + 1.0, col_w - 16.0, 14.0, Rgba::TEXT_PRIMARY, false);
+        canvas.draw_text_in_rect(&txt, lx + 14.0, leg_y, col_w - 16.0, 20.0, 13.5, FontWeight::Medium, Rgba::TEXT_PRIMARY, false);
     }
 
     // Bottom Rolling Sparklines (Latency & FPS)
@@ -1749,7 +2416,7 @@ pub fn render_metrics_panel(
         "Idle".into()
     };
     let footer = format!("HMD {hmd_s}   •   PC {pc_s}   •   Overlay Atlas {atlas_s}   •   {active_panels} Panel(s)");
-    canvas.draw_text(&footer, 0.04 * w, 0.92 * h, 0.92 * w, 15.0, Rgba::TEXT_MUTED, true);
+    canvas.draw_text_in_rect(&footer, 0.04 * w, 0.905 * h, 0.92 * w, 0.07 * h, 14.0, FontWeight::Regular, Rgba::TEXT_MUTED, true);
 
     canvas.pixels
 }
@@ -1760,7 +2427,7 @@ pub fn render_metrics_panel(
 
 pub fn build_global_settings_buttons(
     tab: SettingsTab,
-    prefs: GlobalOverlayPrefs,
+    prefs: &GlobalOverlayPrefs,
 ) -> Vec<UiButton<GlobalSettingsAction>> {
     let mut buttons = vec![
         // Header actions
@@ -1846,6 +2513,7 @@ pub fn build_global_settings_buttons(
                 // Right Col: Pointer Smoothing + Scroll Speed
                 UiButton {
                     rect_uv: [0.525, 0.35, 0.965, 0.57],
+                    extra_rect_uv: None,
                     label: "Pointer Smoothing".into(),
                     value_text: Some(format!("{:.0}%", smooth_frac * 100.0)),
                     icon: None,
@@ -1855,6 +2523,7 @@ pub fn build_global_settings_buttons(
                 },
                 UiButton {
                     rect_uv: [0.525, 0.61, 0.965, 0.83],
+                    extra_rect_uv: None,
                     label: "Scroll Speed".into(),
                     value_text: Some(format!("{:.0}%", scroll_frac * 100.0)),
                     icon: None,
@@ -1922,6 +2591,7 @@ pub fn build_global_settings_buttons(
                 // Right Col: Wrist Watch Scale + Default Panel Width
                 UiButton {
                     rect_uv: [0.525, 0.35, 0.965, 0.57],
+                    extra_rect_uv: None,
                     label: "Wrist Watch Scale".into(),
                     value_text: Some(format!("{:.2}×", prefs.wrist_scale)),
                     icon: None,
@@ -1931,6 +2601,7 @@ pub fn build_global_settings_buttons(
                 },
                 UiButton {
                     rect_uv: [0.525, 0.61, 0.965, 0.83],
+                    extra_rect_uv: None,
                     label: "Default Panel Width".into(),
                     value_text: Some(format!("{:.2} m", prefs.default_width_m)),
                     icon: None,
@@ -1943,8 +2614,45 @@ pub fn build_global_settings_buttons(
         SettingsTab::Keyboard => {
             let kb_frac = ((prefs.keyboard_scale - 0.75) / 0.55).clamp(0.0, 1.0);
             buttons.extend([
+                UiButton::simple(
+                    [0.035, 0.35, 0.255, 0.46],
+                    "Compact 75%",
+                    if prefs.keyboard_mode == KeyboardMode::Compact { ButtonStyle::Active } else { ButtonStyle::Subtle },
+                    GlobalSettingsAction::SetKeyboardMode(KeyboardMode::Compact),
+                ),
+                UiButton::simple(
+                    [0.268, 0.35, 0.485, 0.46],
+                    "Full 100%",
+                    if prefs.keyboard_mode == KeyboardMode::FullSize { ButtonStyle::Active } else { ButtonStyle::Subtle },
+                    GlobalSettingsAction::SetKeyboardMode(KeyboardMode::FullSize),
+                ),
+                UiButton::simple(
+                    [0.035, 0.56, 0.255, 0.67],
+                    "ANSI (US)",
+                    if prefs.keyboard_layout == KeyboardLayout::Ansi { ButtonStyle::Active } else { ButtonStyle::Subtle },
+                    GlobalSettingsAction::SetKeyboardLayout(KeyboardLayout::Ansi),
+                ),
+                UiButton::simple(
+                    [0.268, 0.56, 0.485, 0.67],
+                    "JIS (JP)",
+                    if prefs.keyboard_layout == KeyboardLayout::Jis { ButtonStyle::Active } else { ButtonStyle::Subtle },
+                    GlobalSettingsAction::SetKeyboardLayout(KeyboardLayout::Jis),
+                ),
+                UiButton::simple(
+                    [0.035, 0.77, 0.255, 0.88],
+                    "Hide w/ Overlays",
+                    if prefs.keyboard_auto_hide { ButtonStyle::Active } else { ButtonStyle::Subtle },
+                    GlobalSettingsAction::SetKeyboardAutoHide(true),
+                ),
+                UiButton::simple(
+                    [0.268, 0.77, 0.485, 0.88],
+                    "Keep Open",
+                    if !prefs.keyboard_auto_hide { ButtonStyle::Active } else { ButtonStyle::Subtle },
+                    GlobalSettingsAction::SetKeyboardAutoHide(false),
+                ),
                 UiButton {
-                    rect_uv: [0.035, 0.35, 0.485, 0.57],
+                    rect_uv: [0.525, 0.35, 0.965, 0.57],
+                    extra_rect_uv: None,
                     label: "Keyboard Scale".into(),
                     value_text: Some(format!("{:.2}×", prefs.keyboard_scale)),
                     icon: None,
@@ -1953,22 +2661,16 @@ pub fn build_global_settings_buttons(
                     action: GlobalSettingsAction::DragSlider(GlobalSliderKind::KeyboardScale),
                 },
                 UiButton::simple(
-                    [0.035, 0.68, 0.255, 0.80],
-                    "Hide w/ Overlays",
-                    if prefs.keyboard_auto_hide { ButtonStyle::Active } else { ButtonStyle::Subtle },
-                    GlobalSettingsAction::SetKeyboardAutoHide(true),
-                ),
-                UiButton::simple(
-                    [0.268, 0.68, 0.485, 0.80],
-                    "Keep Open",
-                    if !prefs.keyboard_auto_hide { ButtonStyle::Active } else { ButtonStyle::Subtle },
-                    GlobalSettingsAction::SetKeyboardAutoHide(false),
-                ),
-                UiButton::simple(
-                    [0.525, 0.35, 0.965, 0.50],
-                    "Open / Close Keyboard Preview",
+                    [0.525, 0.61, 0.738, 0.74],
+                    "Keyboard",
                     ButtonStyle::Normal,
                     GlobalSettingsAction::ToggleKeyboardNow,
+                ),
+                UiButton::simple(
+                    [0.752, 0.61, 0.965, 0.74],
+                    "Numpad",
+                    ButtonStyle::Normal,
+                    GlobalSettingsAction::ToggleNumpadNow,
                 ),
             ]);
         }
@@ -2035,6 +2737,7 @@ pub fn build_global_settings_buttons(
                 // Right Col: Notification Scale + Test Notification button
                 UiButton {
                     rect_uv: [0.525, 0.35, 0.965, 0.57],
+                    extra_rect_uv: None,
                     label: "Notification Scale".into(),
                     value_text: Some(format!("{:.2}×", prefs.notification_scale)),
                     icon: None,
@@ -2067,56 +2770,79 @@ pub fn render_global_settings(
     canvas.fill_rounded_rect(3.0, 3.0, w - 6.0, h - 6.0, 20.0, Rgba::PANEL_BG);
     canvas.stroke_rounded_rect(3.0, 3.0, w - 6.0, h - 6.0, 20.0, 1.3, Rgba::PANEL_BORDER);
 
-    canvas.draw_icon(IconKind::Gear, 32.0, 35.0, 20.0, Rgba::ACCENT);
-    canvas.draw_text("OVERLAY SETTINGS", 52.0, 24.0, 280.0, 20.0, Rgba::TEXT_PRIMARY, false);
+    canvas.draw_icon(IconKind::Gear, 32.0, 0.085 * h, 20.0, Rgba::ACCENT);
+    canvas.draw_text_in_rect("OVERLAY SETTINGS", 52.0, 0.04 * h, 280.0, 0.09 * h, 18.5, FontWeight::SemiBold, Rgba::TEXT_PRIMARY, false);
     canvas.draw_line(22.0, 0.28 * h, w - 22.0, 0.28 * h, 1.1, Rgba::PANEL_BORDER);
     canvas.draw_line(0.505 * w, 0.30 * h, 0.505 * w, h - 22.0, 1.1, Rgba::PANEL_BORDER);
 
     match tab {
         SettingsTab::General => {
-            canvas.draw_text("DOMINANT HAND", 0.038 * w, 0.302 * h, 240.0, 13.0, Rgba::TEXT_MUTED, false);
-            canvas.draw_text("RIGHT-CLICK (A/X + TRIGGER)", 0.038 * w, 0.512 * h, 270.0, 13.0, Rgba::TEXT_MUTED, false);
-            canvas.draw_text("MOTION & ANIMATIONS", 0.038 * w, 0.722 * h, 250.0, 13.0, Rgba::TEXT_MUTED, false);
+            canvas.draw_text_weighted("DOMINANT HAND", 0.038 * w, 0.302 * h, 240.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
+            canvas.draw_text_weighted("RIGHT-CLICK (A/X + TRIGGER)", 0.038 * w, 0.512 * h, 270.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
+            canvas.draw_text_weighted("MOTION & ANIMATIONS", 0.038 * w, 0.722 * h, 250.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
             canvas.fill_rounded_rect(0.525 * w, 0.865 * h, 0.44 * w, 0.095 * h, 10.0, Rgba::CARD_BG);
-            canvas.draw_text(
+            canvas.draw_text_in_rect(
                 "Grip+Trig: Scale  •  2x Left X: Toggle",
                 0.53 * w,
-                0.893 * h,
+                0.865 * h,
                 0.43 * w,
-                13.5,
+                0.095 * h,
+                13.0,
+                FontWeight::Regular,
                 Rgba::TEXT_MUTED,
                 true,
             );
         }
         SettingsTab::Display => {
-            canvas.draw_text("WRIST GLANCE ANGLE", 0.038 * w, 0.302 * h, 240.0, 13.0, Rgba::TEXT_MUTED, false);
-            canvas.draw_text("DEFAULT PANEL SHAPE", 0.038 * w, 0.512 * h, 240.0, 13.0, Rgba::TEXT_MUTED, false);
-            canvas.draw_text("OVERLAY STREAM MAX FPS", 0.038 * w, 0.722 * h, 260.0, 13.0, Rgba::TEXT_MUTED, false);
+            canvas.draw_text_weighted("WRIST GLANCE ANGLE", 0.038 * w, 0.302 * h, 240.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
+            canvas.draw_text_weighted("DEFAULT PANEL SHAPE", 0.038 * w, 0.512 * h, 240.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
+            canvas.draw_text_weighted("OVERLAY STREAM MAX FPS", 0.038 * w, 0.722 * h, 260.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
             canvas.fill_rounded_rect(0.525 * w, 0.865 * h, 0.44 * w, 0.095 * h, 10.0, Rgba::CARD_BG);
-            canvas.draw_text(
+            canvas.draw_text_in_rect(
                 "Zero GPU/VPU load when overlays hidden",
                 0.53 * w,
-                0.893 * h,
+                0.865 * h,
                 0.43 * w,
-                13.5,
+                0.095 * h,
+                13.0,
+                FontWeight::Regular,
                 Rgba::TEXT_MUTED,
                 true,
             );
         }
         SettingsTab::Keyboard => {
-            canvas.draw_text("SIZE & BEHAVIOR", 0.038 * w, 0.302 * h, 240.0, 13.0, Rgba::TEXT_MUTED, false);
-            canvas.draw_text("ON OVERLAY HIDE", 0.038 * w, 0.628 * h, 240.0, 13.0, Rgba::TEXT_MUTED, false);
-            canvas.draw_text("INPUT NOTES", 0.528 * w, 0.302 * h, 240.0, 13.0, Rgba::TEXT_MUTED, false);
-            canvas.fill_rounded_rect(0.525 * w, 0.55 * h, 0.44 * w, 0.35 * h, 12.0, Rgba::CARD_BG);
-            canvas.draw_text("• あ/A sends Alt+Grave for JP IME", 0.545 * w, 0.60 * h, 0.40 * w, 15.0, Rgba::TEXT_PRIMARY, false);
-            canvas.draw_text("• Live Windows IMM32 candidates", 0.545 * w, 0.68 * h, 0.40 * w, 15.0, Rgba::TEXT_MUTED, false);
-            canvas.draw_text("• Hold Grip on deck to reposition", 0.545 * w, 0.76 * h, 0.40 * w, 15.0, Rgba::TEXT_MUTED, false);
+            canvas.draw_text_weighted("FORM FACTOR", 0.038 * w, 0.302 * h, 240.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
+            canvas.draw_text_weighted("KEY LAYOUT", 0.038 * w, 0.512 * h, 240.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
+            canvas.draw_text_weighted("ON OVERLAY HIDE", 0.038 * w, 0.722 * h, 240.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
+            canvas.fill_rounded_rect(0.525 * w, 0.785 * h, 0.44 * w, 0.145 * h, 10.0, Rgba::CARD_BG);
+            canvas.draw_text_in_rect(
+                "Voice models: ALVR Dashboard → Overlay",
+                0.535 * w,
+                0.790 * h,
+                0.42 * w,
+                0.068 * h,
+                13.0,
+                FontWeight::Regular,
+                Rgba::TEXT_MUTED,
+                true,
+            );
+            canvas.draw_text_in_rect(
+                "Hold Grip on deck to reposition",
+                0.535 * w,
+                0.858 * h,
+                0.42 * w,
+                0.068 * h,
+                12.5,
+                FontWeight::Regular,
+                Rgba::TEXT_MUTED,
+                true,
+            );
         }
         SettingsTab::Alerts => {
-            canvas.draw_text("WINDOWS TOAST NOTIFICATIONS", 0.038 * w, 0.302 * h, 270.0, 13.0, Rgba::TEXT_MUTED, false);
-            canvas.draw_text("NOTIFICATION PLACEMENT", 0.038 * w, 0.512 * h, 250.0, 13.0, Rgba::TEXT_MUTED, false);
-            canvas.draw_text("HMD LOW BATTERY WARNING", 0.038 * w, 0.722 * h, 260.0, 13.0, Rgba::TEXT_MUTED, false);
-            canvas.draw_text("PREVIEW", 0.528 * w, 0.302 * h, 240.0, 13.0, Rgba::TEXT_MUTED, false);
+            canvas.draw_text_weighted("WINDOWS TOAST NOTIFICATIONS", 0.038 * w, 0.302 * h, 270.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
+            canvas.draw_text_weighted("NOTIFICATION PLACEMENT", 0.038 * w, 0.512 * h, 250.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
+            canvas.draw_text_weighted("HMD LOW BATTERY WARNING", 0.038 * w, 0.722 * h, 260.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
+            canvas.draw_text_weighted("PREVIEW", 0.528 * w, 0.302 * h, 240.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
         }
     }
 
@@ -2132,10 +2858,11 @@ pub fn render_global_settings(
             if hovered {
                 canvas.stroke_rounded_rect(x, y, bw, bh, 12.0, 1.4, Rgba::HOVER_RIM);
             }
-            canvas.draw_text(&btn.label, x + 14.0, y + 10.0, 175.0, 17.0, Rgba::TEXT_PRIMARY, false);
+            let top_h = bh * 0.48;
+            canvas.draw_text_in_rect(&btn.label, x + 14.0, y + 2.0, 175.0, top_h, 16.0, FontWeight::Medium, Rgba::TEXT_PRIMARY, false);
             if let Some(val) = &btn.value_text {
-                let vw = canvas.measure_text_width(val, 16.0);
-                canvas.draw_text(val, x + bw - vw - 14.0, y + 11.0, vw + 4.0, 16.0, Rgba::ACCENT, false);
+                let vw = canvas.measure_text_width_weighted(val, 15.0, FontWeight::SemiBold);
+                canvas.draw_text_in_rect(val, x + bw - vw - 14.0, y + 2.0, vw + 4.0, top_h, 15.0, FontWeight::SemiBold, Rgba::ACCENT, false);
             }
             canvas.draw_slider(
                 x + 6.0,
@@ -2157,13 +2884,18 @@ pub fn render_global_settings(
             canvas.draw_icon(icon, x + bw * 0.5, y + bh * 0.5, 18.0, fg);
         } else {
             let fs = if btn.label.len() > 13 {
-                13.5
+                13.0
             } else if btn.label.len() > 8 {
-                14.5
+                14.0
             } else {
-                16.0
+                15.0
             };
-            canvas.draw_text(&btn.label, x + 4.0, y + (bh - fs) * 0.42, bw - 8.0, fs, Rgba::TEXT_PRIMARY, true);
+            let weight = if btn.style == ButtonStyle::Active {
+                FontWeight::SemiBold
+            } else {
+                FontWeight::Medium
+            };
+            canvas.draw_text_in_rect(&btn.label, x + 4.0, y, bw - 8.0, bh, fs, weight, Rgba::TEXT_PRIMARY, true);
         }
     }
 
@@ -2188,8 +2920,8 @@ pub fn render_notification(notif: &HostNotification) -> Vec<u8> {
     } else {
         format!("{} — {}", notif.app_name, notif.title)
     };
-    canvas.draw_text(&header, 28.0, 18.0, w - 44.0, 21.0, Rgba::TEXT_PRIMARY, false);
-    canvas.draw_text(&notif.body, 28.0, 52.0, w - 44.0, 18.0, Rgba::TEXT_MUTED, false);
+    canvas.draw_text_weighted(&header, 28.0, 20.0, w - 44.0, 19.0, FontWeight::SemiBold, Rgba::TEXT_PRIMARY, false);
+    canvas.draw_text_weighted(&notif.body, 28.0, 54.0, w - 44.0, 16.5, FontWeight::Regular, Rgba::TEXT_MUTED, false);
 
     canvas.pixels
 }
@@ -2265,7 +2997,7 @@ mod tests {
             SettingsTab::Keyboard,
             SettingsTab::Alerts,
         ] {
-            let gs_btns = build_global_settings_buttons(tab, GlobalOverlayPrefs::new(45, true));
+            let gs_btns = build_global_settings_buttons(tab, &GlobalOverlayPrefs::new(45, true));
             for (i, b) in gs_btns.iter().enumerate() {
                 let center = Vec2::new((b.rect_uv[0] + b.rect_uv[2]) * 0.5, (b.rect_uv[1] + b.rect_uv[3]) * 0.5);
                 assert_eq!(hit_test_buttons(&gs_btns, center).map(|(idx, _)| idx), Some(i));
@@ -2281,18 +3013,51 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_ime_candidates_and_keys_render_and_hit_test() {
-        let ime = ImeCandidateState {
-            is_open: true,
-            composition: "にほんご".into(),
-            cursor_pos: 4,
-            candidates: vec!["日本語".into(), "二本語".into()],
-            selected_index: 0,
-        };
-        let buttons = build_keyboard_buttons(false, false, false, false, &ime);
-        assert!(buttons.iter().any(|b| b.action == KeyboardAction::SelectImeCandidate(0)));
-        assert!(buttons.iter().any(|b| b.action == KeyboardAction::ShortcutCopy));
-        let rgba = render_keyboard(&ime, &buttons, Some(0));
-        assert_eq!(rgba.len(), (KEYBOARD_TEX_W * KEYBOARD_TEX_H * 4) as usize);
+    fn compact_full_ansi_jis_keyboards_and_numpad_hit_test_cleanly() {
+        for mode in [KeyboardMode::Compact, KeyboardMode::FullSize] {
+            for layout in [KeyboardLayout::Ansi, KeyboardLayout::Jis] {
+                let btns = build_keyboard_buttons(
+                    mode,
+                    layout,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    &VoiceStatus::Disabled,
+                );
+                assert!(btns.len() >= 80);
+                for (i, b) in btns.iter().enumerate() {
+                    let center = Vec2::new(
+                        (b.rect_uv[0] + b.rect_uv[2]) * 0.5,
+                        (b.rect_uv[1] + b.rect_uv[3]) * 0.5,
+                    );
+                    assert_eq!(
+                        hit_test_buttons(&btns, center).map(|(idx, _)| idx),
+                        Some(i),
+                        "overlap at mode={mode:?} layout={layout:?} btn={} ({})",
+                        i,
+                        b.label
+                    );
+                }
+                let tex = keyboard_tex_size(mode);
+                let px = render_keyboard(mode, &btns, Some(0));
+                assert_eq!(px.len(), (tex.x * tex.y * 4) as usize);
+            }
+        }
+
+        let np_btns = build_numpad_buttons(false);
+        assert_eq!(np_btns.len(), 19);
+        for (i, b) in np_btns.iter().enumerate() {
+            let center = Vec2::new(
+                (b.rect_uv[0] + b.rect_uv[2]) * 0.5,
+                (b.rect_uv[1] + b.rect_uv[3]) * 0.5,
+            );
+            assert_eq!(hit_test_buttons(&np_btns, center).map(|(idx, _)| idx), Some(i));
+        }
+        assert_eq!(
+            render_numpad(&np_btns, Some(5)).len(),
+            (NUMPAD_TEX_W * NUMPAD_TEX_H * 4) as usize
+        );
     }
 }

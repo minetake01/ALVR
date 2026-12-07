@@ -28,6 +28,8 @@ statrs = "0.18"
 pollster = "1.0.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+alvr_overlay_protocol.workspace = true
+alvr_overlay_server.workspace = true
 alvr_server_io.workspace = true
 sysinfo = "0.38"
 tungstenite = "0.29"

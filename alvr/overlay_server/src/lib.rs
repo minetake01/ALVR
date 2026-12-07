@@ -1,7 +1,9 @@
 pub mod atlas;
+pub mod host_config;
 pub mod nal;
 pub mod runtime;
 pub mod traits;
+pub mod voice;
 
 #[cfg(windows)]
 pub mod win32;
@@ -10,6 +12,7 @@ pub use runtime::{OverlayServerCallbacks, OverlayServerRuntime, PlatformBackends
 
 use alvr_common::anyhow::Result;
 use alvr_session::CodecType;
+use std::path::PathBuf;
 
 /// Starts the platform-appropriate overlay server runtime.
 ///
@@ -17,9 +20,10 @@ use alvr_session::CodecType;
 /// [`traits::CaptureBackend`] and [`traits::EncoderBackend`].
 pub fn start_default_runtime(
     codec: CodecType,
+    config_dir: PathBuf,
     callbacks: OverlayServerCallbacks,
 ) -> OverlayServerRuntime {
-    OverlayServerRuntime::start(codec, callbacks, create_platform_backends)
+    OverlayServerRuntime::start(codec, config_dir, callbacks, create_platform_backends)
 }
 
 #[cfg(windows)]

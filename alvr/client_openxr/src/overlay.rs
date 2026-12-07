@@ -12,16 +12,17 @@ use alvr_common::{
     parking_lot::Mutex,
 };
 use alvr_graphics::{
-    GraphicsContext, OverlayAtlasRenderer, OverlayUiRenderer, OverlayUiSurface,
+    GraphicsContext, OverlayAtlasRenderer, OverlayUiBatch, OverlayUiRenderer, OverlayUiSurface,
+    UiRectPatch,
 };
 use alvr_overlay_client::{
-    OverlayManager, RenderOverlayPanel, RenderUiSurface, UiSurfaceKind, cylinder_central_angle,
-    cylinder_layer_pose, laser,
+    OverlayManager, RenderOverlayPanel, RenderUiSurface, SurfaceUpload, UiSurfaceKind,
+    cylinder_central_angle, cylinder_layer_pose, laser,
     ui_widgets::{
-        GLOBAL_SETTINGS_TEX_H, GLOBAL_SETTINGS_TEX_W, KEYBOARD_TEX_H, KEYBOARD_TEX_W,
-        METRICS_TEX_H, METRICS_TEX_W, NOTIF_TEX_H, NOTIF_TEX_W, PICKER_TEX_H, PICKER_TEX_W,
-        SETTINGS_TEX_H, SETTINGS_TEX_W, TOOLBAR_TEX_H, TOOLBAR_TEX_W, WRIST_MENU_TEX_H,
-        WRIST_MENU_TEX_W, WRIST_TEX_H, WRIST_TEX_W,
+        GLOBAL_SETTINGS_TEX_H, GLOBAL_SETTINGS_TEX_W, KEYBOARD_COMPACT_TEX_H,
+        KEYBOARD_COMPACT_TEX_W, METRICS_TEX_H, METRICS_TEX_W, NOTIF_TEX_H, NOTIF_TEX_W,
+        NUMPAD_TEX_H, NUMPAD_TEX_W, PICKER_TEX_H, PICKER_TEX_W, SETTINGS_TEX_H, SETTINGS_TEX_W,
+        TOOLBAR_TEX_H, TOOLBAR_TEX_W, WRIST_MENU_TEX_H, WRIST_MENU_TEX_W, WRIST_TEX_H, WRIST_TEX_W,
     },
 };
 use alvr_overlay_protocol::{OverlayDecoderConfig, OverlayServerPacket, OverlayShape};
@@ -77,19 +78,44 @@ impl UiSwapchainSlot {
         }
     }
 
-    fn upload(&mut self, ui_renderer: &OverlayUiRenderer, rgba: &[u8]) {
+    fn acquire_and_record(
+        &mut self,
+        batch: &mut OverlayUiBatch,
+        ui_renderer: &OverlayUiRenderer,
+        upload: &SurfaceUpload,
+    ) {
         let idx = self.swapchain.acquire_image().unwrap();
         self.swapchain.wait_image(xr::Duration::INFINITE).unwrap();
-        ui_renderer.upload_and_render(&self.surface, rgba, idx);
+        match upload {
+            SurfaceUpload::Full(rgba) => {
+                ui_renderer.record_full_upload(batch, &self.surface, rgba, idx);
+            }
+            SurfaceUpload::Patches(patches) => {
+                let refs: Vec<UiRectPatch<'_>> = patches
+                    .iter()
+                    .map(|p| UiRectPatch {
+                        x: p.x,
+                        y: p.y,
+                        width: p.width,
+                        height: p.height,
+                        rgba: &p.rgba,
+                    })
+                    .collect();
+                ui_renderer.record_patch_upload(batch, &self.surface, &refs, idx);
+            }
+        }
         self.has_uploaded = true;
+    }
+
+    fn release(&mut self) {
         self.swapchain.release_image().unwrap();
     }
 }
 
 /// Manages the dedicated 2nd `MediaCodec` decoder, sRGB mipmapped atlas OpenXR swapchain,
 /// client-rendered overlay UI Quads (wrist watch, floating toolbar, source picker, virtual keyboard
-/// with Japanese IME bar, Windows toast notifications), 3D laser beam + reticle, and OpenXR
-/// `Quad` / `CylinderKHR` submission.
+/// & standalone numpad, telemetry, settings, Windows toast notifications), 3D laser beam + reticle,
+/// and OpenXR `Quad` / `CylinderKHR` submission.
 pub struct OpenXrOverlayPipeline {
     xr_session: xr::Session<xr::OpenGlEs>,
     gfx_ctx: Rc<GraphicsContext>,
@@ -225,7 +251,17 @@ impl OpenXrOverlayPipeline {
                 &xr_session,
                 &gfx_ctx,
                 &ui_renderer,
-                UVec2::new(KEYBOARD_TEX_W, KEYBOARD_TEX_H),
+                UVec2::new(KEYBOARD_COMPACT_TEX_W, KEYBOARD_COMPACT_TEX_H),
+                ui_swapchain_format,
+            ),
+        );
+        ui_slots.insert(
+            UiSurfaceKind::Numpad,
+            UiSwapchainSlot::new(
+                &xr_session,
+                &gfx_ctx,
+                &ui_renderer,
+                UVec2::new(NUMPAD_TEX_W, NUMPAD_TEX_H),
                 ui_swapchain_format,
             ),
         );
@@ -456,6 +492,8 @@ impl OpenXrOverlayPipeline {
         }
 
         self.ui_color_scales.clear();
+        let mut batch_encoder: Option<OverlayUiBatch> = None;
+        let mut acquired_kinds: Vec<UiSurfaceKind> = Vec::new();
         for surf in &ui_surfaces {
             self.ui_color_scales
                 .push(xr::sys::CompositionLayerColorScaleBiasKHR {
@@ -474,10 +512,36 @@ impl OpenXrOverlayPipeline {
                         a: 0.0,
                     },
                 });
-            if let Some(rgba) = &surf.updated_rgba
-                && let Some(slot) = self.ui_slots.get_mut(&surf.kind)
-            {
-                slot.upload(&self.ui_renderer, rgba);
+            if let Some(upload) = &surf.upload {
+                let needs_recreate = self
+                    .ui_slots
+                    .get(&surf.kind)
+                    .is_none_or(|s| s.surface.size() != surf.texture_size);
+                if needs_recreate {
+                    self.ui_slots.insert(
+                        surf.kind,
+                        UiSwapchainSlot::new(
+                            &self.xr_session,
+                            &self.gfx_ctx,
+                            &self.ui_renderer,
+                            surf.texture_size,
+                            self.ui_swapchain_format,
+                        ),
+                    );
+                }
+                if let Some(slot) = self.ui_slots.get_mut(&surf.kind) {
+                    let enc = batch_encoder.get_or_insert_with(|| self.ui_renderer.begin_batch());
+                    slot.acquire_and_record(enc, &self.ui_renderer, upload);
+                    acquired_kinds.push(surf.kind);
+                }
+            }
+        }
+        if let Some(enc) = batch_encoder {
+            self.ui_renderer.submit_batch(enc);
+            for kind in acquired_kinds {
+                if let Some(slot) = self.ui_slots.get_mut(&kind) {
+                    slot.release();
+                }
             }
         }
 

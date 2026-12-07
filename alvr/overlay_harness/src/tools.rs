@@ -31,7 +31,7 @@ pub const TOOLS: &[ToolDef] = &[
         description: "ALVR overlay test harness: current overlay state. Returns visibility, desktop \
             panels (stage-space pose, size, opacity, curved) and visible UI surfaces (kind, pose, \
             size). Surface kinds: Toolbar, PanelSettings, WristWatch, WristMenu, SourcePicker, \
-            Keyboard, Metrics, GlobalSettings, Notification.",
+            Keyboard, Numpad, Metrics, GlobalSettings, Notification.",
         params: &[],
     },
     ToolDef {
@@ -118,6 +118,7 @@ fn surface_kind(name: &str) -> Option<UiSurfaceKind> {
         WristMenu,
         SourcePicker,
         Keyboard,
+        Numpad,
         Metrics,
         GlobalSettings,
         Notification,

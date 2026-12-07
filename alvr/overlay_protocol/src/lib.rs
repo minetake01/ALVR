@@ -139,15 +139,6 @@ pub enum OverlayKeyEvent {
     Text(String),
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
-pub struct ImeCandidateState {
-    pub composition: String,
-    pub cursor_pos: u32,
-    pub candidates: Vec<String>,
-    pub selected_index: u32,
-    pub is_open: bool,
-}
-
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
 pub struct AudioDeviceVolume {
     pub master_volume: f32,
@@ -187,16 +178,285 @@ pub struct StreamMetricsSnapshot {
     pub video_packets_per_sec: u32,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum KeyboardMode {
+    /// 75% compact keyboard with inverted-T arrows nestled in the bottom-right corner and optional
+    /// standalone floating Numpad overlay.
+    #[default]
+    Compact,
+    /// Full-size 100% keyboard with dedicated navigation/arrow cluster and integrated numpad.
+    FullSize,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum KeyboardLayout {
+    #[default]
+    Ansi,
+    Jis,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RightClickMode {
+    /// Touch A/X + Pull Trigger (standard Quest Touch modifier) or direct B/Y.
+    #[default]
+    TouchModTrigger,
+    /// Press A/X + Pull Trigger (avoids accidental capacitive touch) or direct B/Y.
+    ClickModTrigger,
+    /// Direct B/Y button only.
+    DirectSecondary,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DominantHand {
+    /// Right-handed: Wrist Watch sits on the Left wrist.
+    #[default]
+    Right,
+    /// Left-handed: Wrist Watch sits on the Right wrist.
+    Left,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GlanceSensitivity {
+    Tight,
+    #[default]
+    Normal,
+    Wide,
+}
+
+impl GlanceSensitivity {
+    /// Cosine of the half-angle gaze cone required to reveal the wrist watch.
+    pub fn enter_dot_threshold(self) -> f32 {
+        match self {
+            Self::Tight => 0.970,  // ~14° half-angle
+            Self::Normal => 0.951, // ~18° half-angle
+            Self::Wide => 0.914,   // ~24° half-angle
+        }
+    }
+
+    /// Cosine of the wider hysteresis half-angle cone that keeps an already-visible watch open
+    /// while reading or glancing up to its quick menu.
+    pub fn maintain_dot_threshold(self) -> f32 {
+        match self {
+            Self::Tight => 0.934,  // ~21° half-angle
+            Self::Normal => 0.899, // ~26° half-angle
+            Self::Wide => 0.848,   // ~32° half-angle
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NotifPosition {
+    #[default]
+    TopRight,
+    TopCenter,
+    BottomCenter,
+}
+
+/// Curated opt-in local speech-to-text models downloadable on demand on the PC host.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VoiceModelId {
+    WhisperSmallQ5,
+    WhisperLargeV3TurboQ5,
+    KotobaWhisperV2,
+    Phonon2En,
+    Phonon25Multi,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceModelEngine {
+    WhisperCpp,
+    Phonon,
+}
+
+impl VoiceModelId {
+    pub const ALL: &'static [Self] = &[
+        Self::WhisperSmallQ5,
+        Self::WhisperLargeV3TurboQ5,
+        Self::KotobaWhisperV2,
+        Self::Phonon25Multi,
+        Self::Phonon2En,
+    ];
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::WhisperSmallQ5 => "Whisper Small (Q5_1)",
+            Self::WhisperLargeV3TurboQ5 => "Whisper Large-v3-Turbo (Q5_0)",
+            Self::KotobaWhisperV2 => "Kotoba-Whisper v2.0 (Japanese)",
+            Self::Phonon2En => "Phonon-2 (English)",
+            Self::Phonon25Multi => "Phonon-2.5 (Multilingual)",
+        }
+    }
+
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Self::WhisperSmallQ5 => "Whisper Small",
+            Self::WhisperLargeV3TurboQ5 => "Whisper Turbo",
+            Self::KotobaWhisperV2 => "Kotoba-Whisper",
+            Self::Phonon2En => "Phonon-2 EN",
+            Self::Phonon25Multi => "Phonon-2.5",
+        }
+    }
+
+    pub fn size_label(self) -> &'static str {
+        match self {
+            Self::WhisperSmallQ5 => "~190 MB",
+            Self::WhisperLargeV3TurboQ5 => "~547 MB",
+            Self::KotobaWhisperV2 => "~1.5 GB",
+            Self::Phonon2En => "~164 MB",
+            Self::Phonon25Multi => "~164 MB",
+        }
+    }
+
+    pub fn languages_label(self) -> &'static str {
+        match self {
+            Self::WhisperSmallQ5 => "Multilingual (JP/EN)",
+            Self::WhisperLargeV3TurboQ5 => "Multilingual (JP/EN)",
+            Self::KotobaWhisperV2 => "Japanese",
+            Self::Phonon2En => "English",
+            Self::Phonon25Multi => "25 Languages (JP/EN)",
+        }
+    }
+
+    pub fn engine(self) -> VoiceModelEngine {
+        match self {
+            Self::WhisperSmallQ5 | Self::WhisperLargeV3TurboQ5 | Self::KotobaWhisperV2 => {
+                VoiceModelEngine::WhisperCpp
+            }
+            Self::Phonon2En | Self::Phonon25Multi => VoiceModelEngine::Phonon,
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::WhisperSmallQ5 => "ggml-small-q5_1.bin",
+            Self::WhisperLargeV3TurboQ5 => "ggml-large-v3-turbo-q5_0.bin",
+            Self::KotobaWhisperV2 => "ggml-kotoba-whisper-v2.0.bin",
+            Self::Phonon2En => "phonon-2",
+            Self::Phonon25Multi => "phonon-2.5",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VoiceLanguage {
+    #[default]
+    Auto,
+    Japanese,
+    English,
+}
+
+impl VoiceLanguage {
+    pub fn whisper_code(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Japanese => "ja",
+            Self::English => "en",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub enum VoiceStatus {
+    /// Voice input is opted-out (default). Nothing is downloaded or loaded.
+    #[default]
+    Disabled,
+    /// Voice input is enabled, but no model is downloaded/selected yet.
+    NeedsModel,
+    /// Model or runtime is currently downloading on the PC host.
+    Downloading {
+        model: VoiceModelId,
+        /// `0.0..=1.0`, or negative when total content length is unknown.
+        progress: f32,
+    },
+    /// Ready to record speech on demand.
+    Idle { model: VoiceModelId },
+    /// Actively capturing microphone audio.
+    Listening,
+    /// Running local STT inference and typing recognized text.
+    Transcribing,
+    /// Recoverable error surfaced clearly to VR and Dashboard.
+    Error(String),
+}
+
+/// Unified overlay configuration shared across ALVR Dashboard, PC Overlay Server, and VR Client.
+///
+/// Stored on PC in `<config_dir>/overlay_host_config.json` and mirrored to the VR headset so
+/// changes in either ALVR Dashboard or VR `Prefs` stay synchronized.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct OverlayHostConfig {
+    pub dominant_hand: DominantHand,
+    pub right_click_mode: RightClickMode,
+    pub reduced_motion: bool,
+    pub pointer_smoothing: f32,
+    pub scroll_speed: f32,
+    pub glance_sensitivity: GlanceSensitivity,
+    pub wrist_scale: f32,
+    pub default_curved: bool,
+    pub default_width_m: f32,
+    pub max_fps: u32,
+    pub keyboard_mode: KeyboardMode,
+    pub keyboard_layout: KeyboardLayout,
+    pub keyboard_scale: f32,
+    pub keyboard_auto_hide: bool,
+    pub notifications_enabled: bool,
+    pub notification_scale: f32,
+    pub notification_pos: NotifPosition,
+    pub low_battery_warn_pct: u8,
+    /// Opt-in voice dictation switch. Defaults to `false`; nothing is ever downloaded until enabled
+    /// and a model is explicitly downloaded by the user.
+    pub voice_enabled: bool,
+    pub voice_model: Option<VoiceModelId>,
+    pub voice_language: VoiceLanguage,
+    pub voice_mic_device: Option<String>,
+}
+
+impl Default for OverlayHostConfig {
+    fn default() -> Self {
+        Self::new(45, true)
+    }
+}
+
+impl OverlayHostConfig {
+    pub fn new(default_max_fps: u32, supports_cylinder: bool) -> Self {
+        Self {
+            dominant_hand: DominantHand::Right,
+            right_click_mode: RightClickMode::TouchModTrigger,
+            reduced_motion: false,
+            pointer_smoothing: 0.25,
+            scroll_speed: 0.28,
+            glance_sensitivity: GlanceSensitivity::Normal,
+            wrist_scale: 1.0,
+            default_curved: supports_cylinder,
+            default_width_m: 1.35,
+            max_fps: default_max_fps.clamp(30, 60),
+            keyboard_mode: KeyboardMode::Compact,
+            keyboard_layout: KeyboardLayout::Ansi,
+            keyboard_scale: 1.0,
+            keyboard_auto_hide: true,
+            notifications_enabled: true,
+            notification_scale: 1.0,
+            notification_pos: NotifPosition::TopRight,
+            low_battery_warn_pct: 20,
+            voice_enabled: false,
+            voice_model: None,
+            voice_language: VoiceLanguage::Auto,
+            voice_mic_device: None,
+        }
+    }
+}
+
 /// Overlay control packets sent reliably from PC server to VR client.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum OverlayServerPacket {
     DecoderConfig(OverlayDecoderConfig),
     AtlasLayout(AtlasLayout),
     AvailableSources(Vec<CaptureSourceInfo>),
-    ImeState(ImeCandidateState),
     SystemStatus(HostSystemStatus),
     StreamMetrics(StreamMetricsSnapshot),
     Notification(HostNotification),
+    HostConfig(OverlayHostConfig),
+    VoiceStatus(VoiceStatus),
     Error(String),
 }
 
@@ -213,11 +473,6 @@ pub enum OverlayClientPacket {
     SetStreamingActive(bool),
     Pointer(OverlayPointerEvent),
     Key(OverlayKeyEvent),
-    ImeAction {
-        select_candidate: Option<u32>,
-        commit: bool,
-        cancel: bool,
-    },
     SetMasterVolume {
         volume: f32,
         muted: bool,
@@ -228,6 +483,10 @@ pub enum OverlayClientPacket {
         left: bool,
         right: bool,
     },
+    /// Syncs VR preference edits back to PC `overlay_host_config.json`.
+    UpdateHostConfig(OverlayHostConfig),
+    /// Starts or stops push-to-toggle voice dictation on the PC host (only when opted in).
+    VoiceToggle,
 }
 
 #[cfg(test)]
@@ -258,32 +517,39 @@ mod tests {
                     overlay_id: OverlayId(2),
                     source_id: CaptureSourceId::Window { hwnd: 0x1234 },
                     atlas_rect: AtlasRect {
-                        x: 1936,
+                        x: 1920,
                         y: 0,
-                        width: 624,
-                        height: 720,
+                        width: 640,
+                        height: 480,
                     },
-                    source_resolution: UVec2::new(1248, 1440),
+                    source_resolution: UVec2::new(640, 480),
                 },
             ],
         });
-
-        let json = serde_json::to_string(&packet).unwrap();
-        let decoded: OverlayServerPacket = serde_json::from_str(&json).unwrap();
+        let encoded = serde_json::to_vec(&packet).unwrap();
+        let decoded: OverlayServerPacket = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded, packet);
     }
 
     #[test]
     fn client_packet_roundtrip() {
-        let packet = OverlayClientPacket::Pointer(OverlayPointerEvent::Button {
-            overlay_id: OverlayId(1),
+        let packet = OverlayClientPacket::Pointer(OverlayPointerEvent::Scroll {
+            overlay_id: OverlayId(3),
             uv: Vec2::new(0.25, 0.75),
-            button: MouseButton::Left,
-            pressed: true,
+            delta_x: 0.0,
+            delta_y: -1.5,
         });
-
-        let json = serde_json::to_string(&packet).unwrap();
-        let decoded: OverlayClientPacket = serde_json::from_str(&json).unwrap();
+        let encoded = serde_json::to_vec(&packet).unwrap();
+        let decoded: OverlayClientPacket = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded, packet);
+    }
+
+    #[test]
+    fn host_config_defaults_to_opt_in_voice_disabled_and_compact_keyboard() {
+        let cfg = OverlayHostConfig::default();
+        assert!(!cfg.voice_enabled);
+        assert!(cfg.voice_model.is_none());
+        assert_eq!(cfg.keyboard_mode, KeyboardMode::Compact);
+        assert_eq!(cfg.keyboard_layout, KeyboardLayout::Ansi);
     }
 }

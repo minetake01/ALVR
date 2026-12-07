@@ -1199,6 +1199,7 @@ fn connection_pipeline(
     };
     let overlay_runtime = Arc::new(alvr_overlay_server::start_default_runtime(
         overlay_codec,
+        crate::FILESYSTEM_LAYOUT.get().unwrap().config_dir.clone(),
         OverlayServerCallbacks {
             send_control: Arc::new({
                 let control_sender = Arc::clone(&control_sender);

@@ -1,28 +1,18 @@
 use crate::traits::InputInjector;
 use alvr_common::anyhow::Result;
-use alvr_overlay_protocol::{
-    ImeCandidateState, MouseButton, OverlayKeyEvent, OverlayPointerEvent,
-};
+use alvr_overlay_protocol::{MouseButton, OverlayKeyEvent, OverlayPointerEvent};
 use windows::Win32::UI::{
-    Input::{
-        Ime::{
-            CANDIDATELIST, GCS_COMPSTR, GCS_CURSORPOS, ImmGetCandidateListW,
-            ImmGetCompositionStringW, ImmGetContext, ImmNotifyIME, ImmReleaseContext,
-            NI_CLOSECANDIDATE, NI_COMPOSITIONSTR, NI_SELECTCANDIDATESTR, NOTIFY_IME_INDEX,
-            CPS_CANCEL, CPS_COMPLETE,
-        },
-        KeyboardAndMouse::{
-            INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-            KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE,
-            MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-            MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-            MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
-            MOUSEINPUT, SendInput, VIRTUAL_KEY,
-        },
+    Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
+        MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+        MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
+        MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY,
     },
     WindowsAndMessaging::{
-        GetForegroundWindow, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
     },
 };
 
@@ -30,9 +20,7 @@ const XBUTTON1: u32 = 0x0001;
 const XBUTTON2: u32 = 0x0002;
 const WHEEL_DELTA: f32 = 120.0;
 
-pub struct Win32InputInjector {
-    last_ime_state: ImeCandidateState,
-}
+pub struct Win32InputInjector;
 
 impl Default for Win32InputInjector {
     fn default() -> Self {
@@ -42,10 +30,23 @@ impl Default for Win32InputInjector {
 
 impl Win32InputInjector {
     pub fn new() -> Self {
-        Self {
-            last_ime_state: ImeCandidateState::default(),
-        }
+        Self
     }
+}
+
+fn is_extended_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        0x21..=0x28 // PgUp, PgDn, End, Home, Left, Up, Right, Down
+        | 0x2C // PrintScreen
+        | 0x2D // Insert
+        | 0x2E // Delete
+        | 0x5B..=0x5D // LWin, RWin, Apps/Menu
+        | 0x6F // Numpad Divide
+        | 0x90 // NumLock
+        | 0xA3 // RControl
+        | 0xA5 // RMenu/RAlt
+    )
 }
 
 fn uv_to_virtual_desktop_abs(uv_x: f32, uv_y: f32, target_rect: (i32, i32, u32, u32)) -> (i32, i32) {
@@ -215,17 +216,21 @@ impl InputInjector for Win32InputInjector {
     fn inject_key(&mut self, event: OverlayKeyEvent) -> Result<()> {
         match event {
             OverlayKeyEvent::VirtualKey { vk, pressed } => {
-                let flags = if pressed {
+                let mut flags = if pressed {
                     KEYBD_EVENT_FLAGS(0)
                 } else {
                     KEYEVENTF_KEYUP
                 };
+                if is_extended_vk(vk) {
+                    flags |= KEYEVENTF_EXTENDEDKEY;
+                }
+                let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
                 let input = INPUT {
                     r#type: INPUT_KEYBOARD,
                     Anonymous: INPUT_0 {
                         ki: KEYBDINPUT {
                             wVk: VIRTUAL_KEY(vk),
-                            wScan: 0,
+                            wScan: scan,
                             dwFlags: flags,
                             time: 0,
                             dwExtraInfo: 0,
@@ -273,110 +278,5 @@ impl InputInjector for Win32InputInjector {
             }
         }
         Ok(())
-    }
-
-    fn poll_ime_state(&mut self) -> Option<ImeCandidateState> {
-        let hwnd = unsafe { GetForegroundWindow() };
-        if hwnd.0.is_null() {
-            return None;
-        }
-        let himc = unsafe { ImmGetContext(hwnd) };
-        if himc.0.is_null() {
-            return None;
-        }
-
-        let comp_bytes = unsafe { ImmGetCompositionStringW(himc, GCS_COMPSTR, None, 0) };
-        let composition = if comp_bytes > 0 {
-            let mut buf = vec![0u16; (comp_bytes as usize) / 2];
-            unsafe {
-                ImmGetCompositionStringW(
-                    himc,
-                    GCS_COMPSTR,
-                    Some(buf.as_mut_ptr().cast()),
-                    comp_bytes as u32,
-                );
-            }
-            String::from_utf16_lossy(&buf)
-        } else {
-            String::new()
-        };
-
-        let cursor_pos =
-            unsafe { ImmGetCompositionStringW(himc, GCS_CURSORPOS, None, 0) }.max(0) as u32;
-
-        let mut candidates = Vec::new();
-        let mut selected_index = 0u32;
-        let cand_bytes = unsafe { ImmGetCandidateListW(himc, 0, None, 0) };
-        if cand_bytes >= std::mem::size_of::<CANDIDATELIST>() as u32 {
-            let mut buf = vec![0u8; cand_bytes as usize];
-            let written = unsafe {
-                ImmGetCandidateListW(himc, 0, Some(buf.as_mut_ptr().cast()), cand_bytes)
-            };
-            if written >= std::mem::size_of::<CANDIDATELIST>() as u32 {
-                let list = unsafe { &*(buf.as_ptr().cast::<CANDIDATELIST>()) };
-                selected_index = list.dwSelection;
-                let count = list.dwCount.min(16) as usize;
-                let offsets_ptr = std::ptr::addr_of!(list.dwOffset) as *const u32;
-                for i in 0..count {
-                    let off = unsafe { *offsets_ptr.add(i) } as usize;
-                    if off < buf.len() {
-                        let slice = &buf[off..];
-                        let u16_len = slice.len() / 2;
-                        let mut units = Vec::with_capacity(u16_len);
-                        for chunk in slice.chunks_exact(2) {
-                            let val = u16::from_le_bytes([chunk[0], chunk[1]]);
-                            if val == 0 {
-                                break;
-                            }
-                            units.push(val);
-                        }
-                        candidates.push(String::from_utf16_lossy(&units));
-                    }
-                }
-            }
-        }
-
-        unsafe {
-            let _ = ImmReleaseContext(hwnd, himc);
-        }
-
-        let state = ImeCandidateState {
-            is_open: !composition.is_empty() || !candidates.is_empty(),
-            composition,
-            cursor_pos,
-            candidates,
-            selected_index,
-        };
-
-        if state != self.last_ime_state {
-            self.last_ime_state = state.clone();
-            Some(state)
-        } else {
-            None
-        }
-    }
-
-    fn apply_ime_action(&mut self, select_candidate: Option<u32>, commit: bool, cancel: bool) {
-        let hwnd = unsafe { GetForegroundWindow() };
-        if hwnd.0.is_null() {
-            return;
-        }
-        let himc = unsafe { ImmGetContext(hwnd) };
-        if himc.0.is_null() {
-            return;
-        }
-        unsafe {
-            if let Some(idx) = select_candidate {
-                let _ = ImmNotifyIME(himc, NI_SELECTCANDIDATESTR, NOTIFY_IME_INDEX(0), idx);
-            }
-            if commit {
-                let _ = ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
-                let _ = ImmNotifyIME(himc, NI_CLOSECANDIDATE, NOTIFY_IME_INDEX(0), 0);
-            } else if cancel {
-                let _ = ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
-                let _ = ImmNotifyIME(himc, NI_CLOSECANDIDATE, NOTIFY_IME_INDEX(0), 0);
-            }
-            let _ = ImmReleaseContext(hwnd, himc);
-        }
     }
 }

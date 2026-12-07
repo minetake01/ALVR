@@ -1,7 +1,7 @@
 use alvr_common::{anyhow::Result, glam::UVec2};
 use alvr_overlay_protocol::{
     AtlasLayout, AudioDeviceVolume, CaptureSourceId, CaptureSourceInfo, HostNotification,
-    HostSystemStatus, ImeCandidateState, OverlayKeyEvent, OverlayPointerEvent,
+    HostSystemStatus, OverlayKeyEvent, OverlayPointerEvent,
 };
 use alvr_session::CodecType;
 
@@ -58,7 +58,7 @@ pub trait EncoderBackend: Send {
     ) -> Result<Option<EncodedOverlayFrame>>;
 }
 
-/// Abstract OS mouse / keyboard / IME injection backend.
+/// Abstract OS mouse / keyboard injection backend.
 pub trait InputInjector: Send {
     fn inject_pointer(
         &mut self,
@@ -67,10 +67,6 @@ pub trait InputInjector: Send {
     ) -> Result<()>;
 
     fn inject_key(&mut self, event: OverlayKeyEvent) -> Result<()>;
-
-    fn poll_ime_state(&mut self) -> Option<ImeCandidateState>;
-
-    fn apply_ime_action(&mut self, select_candidate: Option<u32>, commit: bool, cancel: bool);
 }
 
 /// Abstract host system status (volume, battery, clock) backend.
