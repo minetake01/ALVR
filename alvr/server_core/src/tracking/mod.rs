@@ -428,6 +428,7 @@ pub fn tracking_loop(
             &mut gestures_button_mapping_manager,
         ) {
             if !device_motion_keys.contains(&*inp::HAND_LEFT_ID)
+                && !ctx.hand_overlay_captured[0].load(std::sync::atomic::Ordering::Relaxed)
                 && let Some(hand_skeleton) = tracking.hand_skeletons[0]
             {
                 ctx.events_sender
@@ -446,6 +447,7 @@ pub fn tracking_loop(
                     .ok();
             }
             if !device_motion_keys.contains(&*inp::HAND_RIGHT_ID)
+                && !ctx.hand_overlay_captured[1].load(std::sync::atomic::Ordering::Relaxed)
                 && let Some(hand_skeleton) = tracking.hand_skeletons[1]
             {
                 ctx.events_sender

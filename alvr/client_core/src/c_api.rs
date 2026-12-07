@@ -317,7 +317,9 @@ pub extern "C" fn alvr_poll_event(out_event: *mut AlvrEvent) -> bool {
                     },
                 }
             }
-            ClientCoreEvent::RealTimeConfig(_) => AlvrEvent::RealTimeConfig {},
+            ClientCoreEvent::RealTimeConfig(_) | ClientCoreEvent::Overlay(_) => {
+                AlvrEvent::RealTimeConfig {}
+            }
         };
 
         unsafe { *out_event = event };

@@ -19,11 +19,13 @@ use alvr_common::{
     warn,
 };
 use alvr_events::{AdbEvent, ButtonEvent, EventType};
+use alvr_overlay_protocol::OverlayVideoPacketHeader;
+use alvr_overlay_server::OverlayServerCallbacks;
 use alvr_packets::{
     AUDIO, CONTROL, ClientConnectionResult, ClientConnectionsAction, ClientControlPacket,
     ClientNegotiatedStreamingConfig, ClientStatistics, HAPTICS, NegotiatedStreamingConfigExt,
-    RealTimeConfig, STATISTICS, ServerControlPacket, StreamConfigPacket, TRACKING, VIDEO,
-    VideoPacketHeader,
+    OVERLAY_VIDEO, RealTimeConfig, STATISTICS, ServerControlPacket, StreamConfigPacket, TRACKING,
+    VIDEO, VideoPacketHeader,
 };
 use alvr_session::{
     BodyTrackingSinkConfig, CodecType, ControllersEmulationMode, FrameSize, H264Profile, Settings,
@@ -1174,6 +1176,48 @@ fn connection_pipeline(
         socket.request_stream(CONTROL, SocketTransport::Tcp),
     ));
 
+    // ---------- OVERLAY STREAM ----------
+
+    let overlay_video_sender = Arc::new(Mutex::new(
+        socket.request_stream::<OverlayVideoPacketHeader>(OVERLAY_VIDEO, preferred_transports.video),
+    ));
+    let overlay_codec = match codec {
+        CodecType::H264 => CodecType::H264,
+        CodecType::Hevc | CodecType::AV1 => CodecType::Hevc,
+    };
+    let overlay_runtime = Arc::new(alvr_overlay_server::start_default_runtime(
+        overlay_codec,
+        OverlayServerCallbacks {
+            send_control: Arc::new({
+                let control_sender = Arc::clone(&control_sender);
+                move |packet| {
+                    control_sender
+                        .lock()
+                        .send_header(&ServerControlPacket::Overlay(packet))
+                        .ok();
+                }
+            }),
+            send_video: Arc::new({
+                let overlay_video_sender = Arc::clone(&overlay_video_sender);
+                move |header, payload| {
+                    overlay_video_sender
+                        .lock()
+                        .send_header_with_payload(&header, &payload)
+                        .ok();
+                }
+            }),
+            on_hand_overlay_capture: Arc::new({
+                let ctx = Arc::clone(&ctx);
+                move |left, right| {
+                    ctx.hand_overlay_captured[0]
+                        .store(left, std::sync::atomic::Ordering::Relaxed);
+                    ctx.hand_overlay_captured[1]
+                        .store(right, std::sync::atomic::Ordering::Relaxed);
+                }
+            }),
+        },
+    ));
+
     let real_time_update_thread = thread::spawn({
         let control_sender = Arc::clone(&control_sender);
         let client_hostname = client_hostname.clone();
@@ -1253,6 +1297,7 @@ fn connection_pipeline(
 
         let disconnect_notif = Arc::clone(&disconnect_notif);
         let control_sender = Arc::clone(&control_sender);
+        let overlay_runtime = Arc::clone(&overlay_runtime);
         let client_hostname = client_hostname.clone();
 
         let mut control_receiver =
@@ -1392,6 +1437,9 @@ fn connection_pipeline(
                             .send(ServerCoreEvent::ProximityState(headset_is_worn))
                             .ok();
                     }
+                    ClientControlPacket::Overlay(packet) => {
+                        overlay_runtime.handle_client_packet(packet);
+                    }
                     ClientControlPacket::Reserved(_) | ClientControlPacket::ReservedBuffer(_) => (),
                 }
 
@@ -1502,6 +1550,8 @@ fn connection_pipeline(
     // This requests shutdown from threads
     *ctx.video_channel_sender.lock() = None;
     *ctx.haptics_sender.lock() = None;
+    ctx.hand_overlay_captured[0].store(false, std::sync::atomic::Ordering::Relaxed);
+    ctx.hand_overlay_captured[1].store(false, std::sync::atomic::Ordering::Relaxed);
 
     *ctx.video_recording_file.lock() = None;
 
@@ -1547,6 +1597,7 @@ fn connection_pipeline(
     statistics_thread.join().ok();
     real_time_update_thread.join().ok();
     control_receive_thread.join().ok();
+    drop(overlay_runtime);
     tcp_receive_thread.join().ok();
     if let Some(thread) = maybe_udp_receive_thread {
         thread.join().ok();

@@ -3,6 +3,7 @@ mod extra_extensions;
 mod graphics;
 mod interaction;
 mod lobby;
+mod overlay;
 mod passthrough;
 mod stream;
 
@@ -221,6 +222,7 @@ pub fn entry_point() {
     {
         selected_exts.khr_android_create_instance = true;
     }
+    selected_exts.khr_composition_layer_cylinder = true;
     selected_exts.khr_convert_timespec_time = true;
     selected_exts.khr_opengl_es_enable = true;
     selected_exts.meta_body_tracking_full_body = true;
@@ -576,6 +578,11 @@ pub fn entry_point() {
                             stream.update_real_time_config(&config);
                         }
                     }
+                    ClientCoreEvent::Overlay(packet) => {
+                        if let Some(stream) = &mut stream_context {
+                            stream.handle_overlay_packet(packet);
+                        }
+                    }
                 }
             }
 
@@ -606,24 +613,28 @@ pub fn entry_point() {
             }
 
             // todo: allow rendering lobby and stream layers at the same time and add cross fade
-            let (layer, display_time) = if let Some(stream) = &mut stream_context {
+            let (layer, overlay_layers, display_time) = if let Some(stream) = &mut stream_context {
                 stream.render(frame_interval, vsync_time)
             } else {
-                (lobby.render(vsync_time), vsync_time)
+                (lobby.render(vsync_time), Vec::new(), vsync_time)
             };
 
-            let layers: &[&xr::CompositionLayerBase<_>] =
-                if let Some(passthrough_layer) = &passthrough_layer {
-                    &[passthrough_layer, &layer.build()]
-                } else {
-                    &[&layer.build()]
-                };
+            let built_layer = layer.build();
+            let mut layers: Vec<&xr::CompositionLayerBase<_>> =
+                Vec::with_capacity(2 + overlay_layers.len());
+            if let Some(passthrough_layer) = &passthrough_layer {
+                layers.push(passthrough_layer);
+            }
+            layers.push(&built_layer);
+            for ov in &overlay_layers {
+                layers.push(ov.as_base());
+            }
 
             graphics_context.make_current();
             let res = xr_frame_stream.end(
                 to_xr_time(display_time),
                 xr::EnvironmentBlendMode::OPAQUE,
-                layers,
+                &layers,
             );
 
             if let Err(e) = res {

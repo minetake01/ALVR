@@ -10,6 +10,7 @@ use alvr_common::{
     *,
 };
 use alvr_graphics::HandData;
+use alvr_overlay_client::{HandOverlayInput, HandSide};
 use alvr_packets::{ButtonEntry, ButtonValue, ClientStreamConfig, FaceData, FaceExpressions};
 use alvr_session::{BodyTrackingBDConfig, BodyTrackingSourcesConfig, FaceTrackingSourcesConfig};
 use openxr as xr;
@@ -105,7 +106,6 @@ pub struct HandInteraction {
 
     #[expect(dead_code)]
     pub aim_action: xr::Action<xr::Posef>,
-    #[expect(dead_code)]
     pub aim_space: xr::Space,
 
     pub detached_grip_action: Option<xr::Action<xr::Posef>>,
@@ -1135,4 +1135,134 @@ pub fn get_bd_motion_trackers(source: &BodyTracker, time: Duration) -> Vec<(u64,
     }
 
     Vec::new()
+}
+
+pub fn classify_button_hand(path_id: u64) -> Option<HandSide> {
+    let info = BUTTON_INFO.get(&path_id)?;
+    if info.device_id == *HAND_LEFT_ID {
+        Some(HandSide::Left)
+    } else if info.device_id == *HAND_RIGHT_ID {
+        Some(HandSide::Right)
+    } else {
+        None
+    }
+}
+
+fn read_binary_button(
+    xr_session: &xr::Session<xr::OpenGlEs>,
+    button_actions: &HashMap<u64, ButtonAction>,
+    id: u64,
+) -> bool {
+    match button_actions.get(&id) {
+        Some(ButtonAction::Binary(action)) => action
+            .state(xr_session, xr::Path::NULL)
+            .map(|s| s.current_state)
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+fn read_scalar_button(
+    xr_session: &xr::Session<xr::OpenGlEs>,
+    button_actions: &HashMap<u64, ButtonAction>,
+    id: u64,
+) -> f32 {
+    match button_actions.get(&id) {
+        Some(ButtonAction::Scalar(action)) => action
+            .state(xr_session, xr::Path::NULL)
+            .map(|s| s.current_state)
+            .unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+/// Polls controller aim poses, wrist poses, trigger/grip/stick states, and hand-tracking pinch
+/// distances for client-side overlay interaction.
+pub fn poll_overlay_hand_inputs(
+    xr_session: &xr::Session<xr::OpenGlEs>,
+    stage_reference_space: &xr::Space,
+    time: Duration,
+    int_ctx: &InteractionContext,
+    hand_data: &[&HandData; 2],
+) -> [HandOverlayInput; 2] {
+    let xr_time = crate::to_xr_time(time);
+    let actions = &int_ctx.button_actions;
+
+    let build_hand = |idx: usize| -> HandOverlayInput {
+        let hand_int = &int_ctx.hands_interaction[idx];
+        let aim_pose = hand_int
+            .aim_space
+            .locate(stage_reference_space, xr_time)
+            .ok()
+            .filter(|loc| {
+                loc.location_flags
+                    .contains(SpaceLocationFlags::POSITION_VALID | SpaceLocationFlags::ORIENTATION_VALID)
+            })
+            .map(|loc| crate::from_xr_pose(loc.pose))
+            .or_else(|| {
+                // Fall back to hand-tracking index proximal -> tip ray when controllers are down.
+                let joints = hand_data[idx].skeleton_joints?;
+                let wrist = joints[1];
+                Some(wrist)
+            });
+
+        let wrist_pose = hand_data[idx]
+            .grip_motion
+            .map(|m| m.pose)
+            .or_else(|| hand_data[idx].skeleton_joints.map(|j| j[1]));
+
+        // OpenXR hand joint indices: 5 = THUMB_TIP, 10 = INDEX_TIP
+        let hand_pinch_distance_m = hand_data[idx]
+            .skeleton_joints
+            .map(|j| j[5].position.distance(j[10].position));
+
+        if idx == 0 {
+            let trigger = read_scalar_button(xr_session, actions, *LEFT_TRIGGER_VALUE_ID) > 0.65
+                || read_binary_button(xr_session, actions, *LEFT_TRIGGER_CLICK_ID);
+            let grab = read_scalar_button(xr_session, actions, *LEFT_SQUEEZE_VALUE_ID) > 0.65
+                || read_binary_button(xr_session, actions, *LEFT_SQUEEZE_CLICK_ID);
+            let secondary = read_binary_button(xr_session, actions, *LEFT_Y_CLICK_ID);
+            let stick = alvr_common::glam::Vec2::new(
+                read_scalar_button(xr_session, actions, *LEFT_THUMBSTICK_X_ID),
+                read_scalar_button(xr_session, actions, *LEFT_THUMBSTICK_Y_ID),
+            );
+            // Left squeeze + left thumbstick click toggles overlay without colliding with SteamVR menu.
+            let toggle_button =
+                grab && read_binary_button(xr_session, actions, *LEFT_THUMBSTICK_CLICK_ID);
+
+            HandOverlayInput {
+                aim_pose,
+                wrist_pose,
+                primary_click: trigger,
+                secondary_click: secondary,
+                grab_held: grab,
+                stick,
+                toggle_button,
+                hand_pinch_distance_m,
+            }
+        } else {
+            let trigger = read_scalar_button(xr_session, actions, *RIGHT_TRIGGER_VALUE_ID) > 0.65
+                || read_binary_button(xr_session, actions, *RIGHT_TRIGGER_CLICK_ID);
+            let grab = read_scalar_button(xr_session, actions, *RIGHT_SQUEEZE_VALUE_ID) > 0.65
+                || read_binary_button(xr_session, actions, *RIGHT_SQUEEZE_CLICK_ID);
+            let secondary = read_binary_button(xr_session, actions, *RIGHT_B_CLICK_ID);
+            let stick = alvr_common::glam::Vec2::new(
+                read_scalar_button(xr_session, actions, *RIGHT_THUMBSTICK_X_ID),
+                read_scalar_button(xr_session, actions, *RIGHT_THUMBSTICK_Y_ID),
+            );
+
+            HandOverlayInput {
+                aim_pose,
+                wrist_pose,
+                primary_click: trigger,
+                secondary_click: secondary,
+                grab_held: grab,
+                stick,
+                toggle_button: false,
+                hand_pinch_distance_m,
+            }
+        }
+    };
+
+    [build_hand(0), build_hand(1)]
 }

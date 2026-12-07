@@ -1,6 +1,7 @@
 use crate::{
     graphics::{self, ProjectionLayerAlphaConfig, ProjectionLayerBuilder},
     interaction::{self, InteractionContext, InteractionSourcesConfig},
+    overlay::{OpenXrOverlayPipeline, OverlayLayerItem},
 };
 use alvr_client_core::{
     ClientCoreContext, VideoFrameMetadata,
@@ -12,9 +13,11 @@ use alvr_common::{
     anyhow::Result,
     error,
     glam::{UVec2, Vec2},
-    parking_lot::RwLock,
+    parking_lot::{Mutex, RwLock},
 };
 use alvr_graphics::{GraphicsContext, StreamRenderer, StreamViewParams};
+use alvr_overlay_client::OverlayManager;
+use alvr_overlay_protocol::OverlayServerPacket;
 use alvr_packets::{ClientStreamConfig, RealTimeConfig, TrackingData};
 use alvr_session::{
     ClientsideFoveationConfig, ClientsideFoveationMode, ClientsidePostProcessingConfig, CodecType,
@@ -94,6 +97,8 @@ pub struct StreamContext {
     target_view_resolution: UVec2,
     renderer: StreamRenderer,
     decoder: Option<(VideoDecoderConfig, VideoDecoderSource)>,
+    overlay: OpenXrOverlayPipeline,
+    latest_overlay_poses: Arc<RwLock<(Pose, [Option<Pose>; 2])>>,
     use_custom_reprojection: bool,
 }
 
@@ -162,7 +167,7 @@ impl StreamContext {
         ];
 
         let renderer = StreamRenderer::new(
-            gfx_ctx,
+            Rc::clone(&gfx_ctx),
             config.view_resolution,
             target_view_resolution,
             [
@@ -215,6 +220,14 @@ impl StreamContext {
             xr::ReferenceSpaceType::VIEW,
         ));
 
+        let overlay = OpenXrOverlayPipeline::new(
+            xr_session.clone(),
+            gfx_ctx,
+            core_ctx.platform(),
+            config.decoder_options.clone(),
+            config.force_software_decoder,
+        );
+
         let mut this = StreamContext {
             use_custom_reprojection: core_ctx.platform().is_yvr(),
             core_context: core_ctx,
@@ -233,6 +246,8 @@ impl StreamContext {
             target_view_resolution,
             renderer,
             decoder: None,
+            overlay,
+            latest_overlay_poses: Arc::new(RwLock::new((Pose::IDENTITY, [None, None]))),
         };
 
         this.update_reference_space();
@@ -277,6 +292,8 @@ impl StreamContext {
             let view_reference_space = Arc::clone(&self.view_reference_space);
             let refresh_rate = self.config.refresh_rate_hint;
             let running = Arc::clone(&self.input_thread_running);
+            let overlay_manager = self.overlay.manager();
+            let latest_overlay_poses = Arc::clone(&self.latest_overlay_poses);
             move || {
                 stream_input_loop(
                     &core_ctx,
@@ -286,6 +303,8 @@ impl StreamContext {
                     &view_reference_space,
                     refresh_rate,
                     running,
+                    overlay_manager,
+                    latest_overlay_poses,
                 )
             }
         }));
@@ -328,11 +347,17 @@ impl StreamContext {
         self.config.clientside_post_processing = config.clientside_post_processing.clone();
     }
 
+    pub fn handle_overlay_packet(&mut self, packet: OverlayServerPacket) {
+        let head_pose = self.latest_overlay_poses.read().0;
+        self.overlay
+            .handle_server_packet(&self.core_context, packet, head_pose);
+    }
+
     pub fn render(
         &mut self,
         frame_interval: Duration,
         vsync_time: Duration,
-    ) -> (ProjectionLayerBuilder<'_>, Duration) {
+    ) -> (ProjectionLayerBuilder<'_>, Vec<OverlayLayerItem<'_>>, Duration) {
         let xr_vsync_time = xr::Time::from_nanos(vsync_time.as_nanos() as _);
         let frame_poll_deadline = Instant::now()
             + Duration::from_secs_f32(
@@ -507,7 +532,16 @@ impl StreamContext {
             clientside_post_processing,
         );
 
-        (layer, openxr_display_time)
+        self.overlay.update_decoded_frame();
+        let (head_pose, wrist_poses) = *self.latest_overlay_poses.read();
+        let overlay_layers = self.overlay.build_layers(
+            &self.stage_reference_space,
+            head_pose,
+            wrist_poses[0],
+            wrist_poses[1],
+        );
+
+        (layer, overlay_layers, openxr_display_time)
     }
 }
 
@@ -518,6 +552,7 @@ impl Drop for StreamContext {
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn stream_input_loop(
     core_ctx: &ClientCoreContext,
     xr_session: xr::Session<xr::OpenGlEs>,
@@ -526,6 +561,8 @@ fn stream_input_loop(
     view_reference_space: &xr::Space,
     refresh_rate: f32,
     running: Arc<RelaxedAtomic>,
+    overlay_manager: Arc<Mutex<OverlayManager>>,
+    latest_overlay_poses: Arc<RwLock<(Pose, [Option<Pose>; 2])>>,
 ) {
     let mut last_controller_poses = [Pose::IDENTITY; 2];
     let mut last_palm_poses = [Pose::IDENTITY; 2];
@@ -636,7 +673,32 @@ fn stream_input_loop(
             device_motions.append(&mut interaction::get_bd_motion_trackers(source, now));
         }
 
+        let overlay_hands = interaction::poll_overlay_hand_inputs(
+            &xr_session,
+            stage_reference_space,
+            now,
+            int_ctx,
+            &[&left_hand_data, &right_hand_data],
+        );
+        let raw_button_entries = interaction::update_buttons(&xr_session, &int_ctx.button_actions);
+
         drop(int_ctx_lock);
+
+        *latest_overlay_poses.write() = (
+            head_motion.pose,
+            [overlay_hands[0].wrist_pose, overlay_hands[1].wrist_pose],
+        );
+
+        let (filtered_buttons, overlay_packets) = overlay_manager.lock().update_interaction(
+            Instant::now(),
+            head_motion.pose,
+            overlay_hands,
+            raw_button_entries,
+            interaction::classify_button_hand,
+        );
+        for packet in overlay_packets {
+            core_ctx.send_overlay_packet(packet);
+        }
 
         // Even though the server is already adding the motion-to-photon latency, here we use
         // target_time as the poll_timestamp to compensate for the fact that video frames are sent
@@ -654,10 +716,8 @@ fn stream_input_loop(
             body,
         });
 
-        let button_entries =
-            interaction::update_buttons(&xr_session, &interaction_ctx.read().button_actions);
-        if !button_entries.is_empty() {
-            core_ctx.send_buttons(button_entries);
+        if !filtered_buttons.is_empty() {
+            core_ctx.send_buttons(filtered_buttons);
         }
 
         deadline += frame_interval / 3;

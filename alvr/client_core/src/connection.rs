@@ -13,11 +13,12 @@ use alvr_common::{
     parking_lot::{Condvar, Mutex, RwLock},
     wait_rwlock, warn,
 };
+use alvr_overlay_protocol::{OverlayClientPacket, OverlayVideoPacketHeader};
 use alvr_packets::{
     AUDIO, CONTROL, ClientConnectionResult, ClientControlPacket, ClientStatistics,
-    ConnectionAcceptedInfo, HAPTICS, Haptics, STATISTICS, ServerControlPacket, StreamConfigPacket,
-    TRACKING, TrackingData, VIDEO, VideoPacketHeader, VideoStreamingCapabilities,
-    VideoStreamingCapabilitiesExt,
+    ConnectionAcceptedInfo, HAPTICS, Haptics, OVERLAY_VIDEO, STATISTICS, ServerControlPacket,
+    StreamConfigPacket, TRACKING, TrackingData, VIDEO, VideoPacketHeader,
+    VideoStreamingCapabilities, VideoStreamingCapabilitiesExt,
 };
 use alvr_session::{SocketTransport, settings_schema::Switch};
 use alvr_sockets::{
@@ -66,6 +67,7 @@ pub struct ConnectionContext {
     pub statistics_sender: Mutex<Option<StreamSender<ClientStatistics>>>,
     pub statistics_manager: Mutex<Option<StatisticsManager>>,
     pub decoder_callback: Mutex<Option<Box<DecoderCallback>>>,
+    pub overlay_decoder_callback: Mutex<Option<Box<DecoderCallback>>>,
     pub video_frame_metadata_queue: Mutex<VecDeque<(Duration, VideoFrameMetadata)>>,
     pub max_prediction: RwLock<Duration>,
 }
@@ -313,6 +315,69 @@ fn connection_pipeline(
         }
     });
 
+    // ---------- OVERLAY VIDEO STREAM ----------
+
+    let overlay_video_receive_thread = thread::spawn({
+        let ctx = Arc::clone(&ctx);
+        let mut overlay_receiver = socket.subscribe_to_stream::<OverlayVideoPacketHeader>(
+            OVERLAY_VIDEO,
+            preferred_transports.video,
+            MAX_UNREAD_PACKETS,
+        );
+        move || {
+            let mut stream_corrupted = true;
+            while is_streaming(&ctx) {
+                let data = match overlay_receiver.recv(STREAMING_RECV_TIMEOUT) {
+                    Ok(data) => data,
+                    Err(ConnectionError::TryAgain(_)) => continue,
+                    Err(ConnectionError::Other(_)) => return,
+                };
+                let Ok((header, nal)) = data.get() else {
+                    return;
+                };
+
+                if header.is_idr {
+                    stream_corrupted = false;
+                } else if data.had_packet_loss() {
+                    stream_corrupted = true;
+                    if let Some(sender) = &mut *ctx.control_sender.lock() {
+                        sender
+                            .send_header(&ClientControlPacket::Overlay(
+                                OverlayClientPacket::RequestIdr,
+                            ))
+                            .ok();
+                    }
+                    warn!("Network dropped overlay video packet");
+                }
+
+                if !stream_corrupted {
+                    let submitted = ctx
+                        .overlay_decoder_callback
+                        .lock()
+                        .as_mut()
+                        .is_some_and(|callback| callback(header.timestamp, nal));
+
+                    if !submitted {
+                        stream_corrupted = true;
+                        if let Some(sender) = &mut *ctx.control_sender.lock() {
+                            sender
+                                .send_header(&ClientControlPacket::Overlay(
+                                    OverlayClientPacket::RequestIdr,
+                                ))
+                                .ok();
+                        }
+                    }
+                } else if let Some(sender) = &mut *ctx.control_sender.lock() {
+                    sender
+                        .send_header(&ClientControlPacket::Overlay(
+                            OverlayClientPacket::RequestIdr,
+                        ))
+                        .ok();
+                }
+            }
+        }
+    });
+
     // ---------- GAME AUDIO STREAM ----------
 
     let game_audio_thread = if let Switch::Enabled(config) = settings.audio.game_audio {
@@ -500,6 +565,11 @@ fn connection_pipeline(
                             .lock()
                             .push_back(ClientCoreEvent::RealTimeConfig(config));
                     }
+                    Ok(ServerControlPacket::Overlay(packet)) => {
+                        event_queue
+                            .lock()
+                            .push_back(ClientCoreEvent::Overlay(packet));
+                    }
                     Ok(ServerControlPacket::StartStream) => {
                         error!("Unexpected StartStream paceket");
                     }
@@ -589,6 +659,7 @@ fn connection_pipeline(
     *ctx.control_sender.lock() = None;
     *ctx.tracking_sender.lock() = None;
     *ctx.statistics_sender.lock() = None;
+    *ctx.overlay_decoder_callback.lock() = None;
     *LOG_CHANNEL_SENDER.lock() = None;
 
     event_queue
@@ -601,6 +672,7 @@ fn connection_pipeline(
     dbg_connection!("connection_pipeline: Destroying streams");
 
     video_receive_thread.join().ok();
+    overlay_video_receive_thread.join().ok();
     game_audio_thread.join().ok();
     microphone_thread.join().ok();
     haptics_receive_thread.join().ok();

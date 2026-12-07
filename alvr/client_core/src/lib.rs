@@ -23,6 +23,7 @@ use alvr_common::{
     parking_lot::{Mutex, RwLock},
     warn,
 };
+use alvr_overlay_protocol::{OverlayClientPacket, OverlayServerPacket};
 use alvr_packets::{
     BatteryInfo, ButtonEntry, ClientControlPacket, ClientStreamConfig, RealTimeConfig, TrackingData,
 };
@@ -55,6 +56,7 @@ pub enum ClientCoreEvent {
         config_nal: Vec<u8>,
     },
     RealTimeConfig(RealTimeConfig),
+    Overlay(OverlayServerPacket),
 }
 
 // Note: this struct may change without breaking network protocol changes
@@ -246,6 +248,19 @@ impl ClientCoreContext {
                 .send_header(&ClientControlPacket::ProximityState(headset_is_worn))
                 .ok();
         }
+    }
+
+    pub fn send_overlay_packet(&self, packet: OverlayClientPacket) {
+        if let Some(sender) = &mut *self.connection_context.control_sender.lock() {
+            sender
+                .send_header(&ClientControlPacket::Overlay(packet))
+                .ok();
+        }
+    }
+
+    pub fn set_overlay_decoder_input_callback(&self, callback: Box<DecoderCallback>) {
+        *self.connection_context.overlay_decoder_callback.lock() = Some(callback);
+        self.send_overlay_packet(OverlayClientPacket::RequestIdr);
     }
 
     pub fn get_total_prediction_offset(&self) -> Duration {

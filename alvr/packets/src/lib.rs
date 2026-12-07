@@ -5,6 +5,7 @@ use alvr_common::{
     glam::{Quat, UVec2, Vec2},
     semver::Version,
 };
+use alvr_overlay_protocol::{OverlayClientPacket, OverlayServerPacket};
 use alvr_session::{
     ClientsidePostProcessingConfig, CodecType, PassthroughMode, PerformanceLevel, SessionConfig,
     Settings,
@@ -26,6 +27,7 @@ pub const AUDIO: u16 = 2;
 pub const TRACKING: u16 = 3;
 pub const HAPTICS: u16 = 4;
 pub const STATISTICS: u16 = 5;
+pub use alvr_overlay_protocol::OVERLAY_VIDEO;
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct VideoStreamingCapabilitiesExt {
@@ -163,6 +165,7 @@ pub enum ServerControlPacket {
     Restarting,
     KeepAlive,
     RealTimeConfig(RealTimeConfig),
+    Overlay(OverlayServerPacket),
     Reserved(String),
     ReservedBuffer(Vec<u8>),
 }
@@ -205,6 +208,7 @@ pub enum ClientControlPacket {
         message: String,
     },
     ProximityState(bool),
+    Overlay(OverlayClientPacket),
     Reserved(String),
     ReservedBuffer(Vec<u8>),
 }

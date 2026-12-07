@@ -223,6 +223,7 @@ dependencies = [
  "alvr_audio",
  "alvr_common",
  "alvr_graphics",
+ "alvr_overlay_protocol",
  "alvr_packets",
  "alvr_session",
  "alvr_sockets",
@@ -259,6 +260,8 @@ dependencies = [
  "alvr_client_core",
  "alvr_common",
  "alvr_graphics",
+ "alvr_overlay_client",
+ "alvr_overlay_protocol",
  "alvr_packets",
  "alvr_session",
  "alvr_system_info",
@@ -381,10 +384,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "alvr_overlay_client"
+version = "21.0.0-dev17"
+dependencies = [
+ "alvr_common",
+ "alvr_overlay_protocol",
+ "alvr_packets",
+ "alvr_session",
+]
+
+[[package]]
+name = "alvr_overlay_protocol"
+version = "21.0.0-dev17"
+dependencies = [
+ "alvr_common",
+ "alvr_session",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "alvr_overlay_server"
+version = "21.0.0-dev17"
+dependencies = [
+ "alvr_common",
+ "alvr_overlay_protocol",
+ "alvr_session",
+ "cc",
+ "chrono",
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "alvr_packets"
 version = "21.0.0-dev17"
 dependencies = [
  "alvr_common",
+ "alvr_overlay_protocol",
  "alvr_session",
  "regex",
  "serde",
@@ -400,6 +436,8 @@ dependencies = [
  "alvr_common",
  "alvr_events",
  "alvr_filesystem",
+ "alvr_overlay_protocol",
+ "alvr_overlay_server",
  "alvr_packets",
  "alvr_server_io",
  "alvr_session",

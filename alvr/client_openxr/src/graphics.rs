@@ -37,6 +37,18 @@ pub fn create_swapchain(
     format: u32,
     foveation: Option<&xr::FoveationProfileFB>,
 ) -> xr::Swapchain<xr::OpenGlEs> {
+    create_swapchain_with_mips(session, gfx_ctx, resolution, format, 1, foveation)
+}
+
+#[allow(unused_variables)]
+pub fn create_swapchain_with_mips(
+    session: &xr::Session<xr::OpenGlEs>,
+    gfx_ctx: &GraphicsContext,
+    resolution: UVec2,
+    format: u32,
+    mip_count: u32,
+    foveation: Option<&xr::FoveationProfileFB>,
+) -> xr::Swapchain<xr::OpenGlEs> {
     gfx_ctx.make_current();
 
     let swapchain_info = xr::SwapchainCreateInfo {
@@ -48,7 +60,7 @@ pub fn create_swapchain(
         height: resolution.y,
         face_count: 1,
         array_size: 1,
-        mip_count: 1,
+        mip_count: mip_count.max(1),
     };
 
     session.create_swapchain(&swapchain_info).unwrap()

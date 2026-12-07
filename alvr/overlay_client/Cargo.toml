@@ -1,0 +1,12 @@
+[package]
+name = "alvr_overlay_client"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+alvr_common.workspace = true
+alvr_overlay_protocol.workspace = true
+alvr_packets.workspace = true
+alvr_session.workspace = true
