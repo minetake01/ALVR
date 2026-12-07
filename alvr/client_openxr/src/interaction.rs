@@ -1225,7 +1225,8 @@ pub fn poll_overlay_hand_inputs(
             .map(|j| j[5].position.distance(j[10].position));
 
         if idx == 0 {
-            let trigger = read_scalar_button(xr_session, actions, *LEFT_TRIGGER_VALUE_ID) > 0.65
+            let trigger_value = read_scalar_button(xr_session, actions, *LEFT_TRIGGER_VALUE_ID);
+            let trigger = trigger_value > 0.65
                 || read_binary_button(xr_session, actions, *LEFT_TRIGGER_CLICK_ID);
             let grab = read_scalar_button(xr_session, actions, *LEFT_SQUEEZE_VALUE_ID) > 0.65
                 || read_binary_button(xr_session, actions, *LEFT_SQUEEZE_CLICK_ID);
@@ -1243,6 +1244,7 @@ pub fn poll_overlay_hand_inputs(
             HandOverlayInput {
                 aim_pose,
                 wrist_pose,
+                primary_trigger: trigger_value,
                 primary_click: trigger,
                 secondary_click: secondary,
                 right_click_touch_mod,
@@ -1254,7 +1256,8 @@ pub fn poll_overlay_hand_inputs(
                 hand_pinch_distance_m,
             }
         } else {
-            let trigger = read_scalar_button(xr_session, actions, *RIGHT_TRIGGER_VALUE_ID) > 0.65
+            let trigger_value = read_scalar_button(xr_session, actions, *RIGHT_TRIGGER_VALUE_ID);
+            let trigger = trigger_value > 0.65
                 || read_binary_button(xr_session, actions, *RIGHT_TRIGGER_CLICK_ID);
             let grab = read_scalar_button(xr_session, actions, *RIGHT_SQUEEZE_VALUE_ID) > 0.65
                 || read_binary_button(xr_session, actions, *RIGHT_SQUEEZE_CLICK_ID);
@@ -1269,6 +1272,7 @@ pub fn poll_overlay_hand_inputs(
             HandOverlayInput {
                 aim_pose,
                 wrist_pose,
+                primary_trigger: trigger_value,
                 primary_click: trigger,
                 secondary_click: secondary,
                 right_click_touch_mod,

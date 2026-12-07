@@ -256,6 +256,7 @@ impl Input {
             let stick = self.stick.state(session, *hand).map_or(Vec2::ZERO, |s| {
                 Vec2::new(s.current_state.x, s.current_state.y)
             });
+            let trigger_value = f(&self.trigger);
             let squeeze = f(&self.squeeze) > 0.65;
             let primary_click = b(&self.primary);
 
@@ -263,7 +264,8 @@ impl Input {
             out[idx] = HandOverlayInput {
                 aim_pose: locate(&self.aim_spaces[idx]),
                 wrist_pose: locate(&self.grip_spaces[idx]),
-                primary_click: f(&self.trigger) > 0.65,
+                primary_trigger: trigger_value,
+                primary_click: trigger_value > 0.65,
                 secondary_click: b(&self.secondary),
                 right_click_touch_mod: b(&self.primary_touch),
                 right_click_press_mod: primary_click,

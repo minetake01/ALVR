@@ -379,7 +379,7 @@ pub fn build_toolbar_buttons(
 
 pub fn render_toolbar(
     buttons: &[UiButton<ToolbarAction>],
-    hovered_idx: Option<usize>,
+    hovered_idx: [Option<usize>; 2],
 ) -> Vec<u8> {
     let mut canvas = UiCanvas::new(TOOLBAR_TEX_W, TOOLBAR_TEX_H);
     let w = TOOLBAR_TEX_W as f32;
@@ -393,7 +393,7 @@ pub fn render_toolbar(
         let y = btn.rect_uv[1] * h;
         let bw = (btn.rect_uv[2] - btn.rect_uv[0]) * w;
         let bh = (btn.rect_uv[3] - btn.rect_uv[1]) * h;
-        let hovered = hovered_idx == Some(idx);
+        let hovered = hovered_idx.contains(&Some(idx));
         let (bg, border, fg) = button_colors(btn.style, hovered);
 
         canvas.fill_rounded_rect(x, y, bw, bh, 13.0, bg);
@@ -612,7 +612,7 @@ pub fn build_settings_buttons(
 
 pub fn render_panel_settings(
     buttons: &[UiButton<SettingsAction>],
-    hovered_idx: Option<usize>,
+    hovered_idx: [Option<usize>; 2],
 ) -> Vec<u8> {
     let mut canvas = UiCanvas::new(SETTINGS_TEX_W, SETTINGS_TEX_H);
     let w = SETTINGS_TEX_W as f32;
@@ -634,7 +634,7 @@ pub fn render_panel_settings(
         let y = btn.rect_uv[1] * h;
         let bw = (btn.rect_uv[2] - btn.rect_uv[0]) * w;
         let bh = (btn.rect_uv[3] - btn.rect_uv[1]) * h;
-        let hovered = hovered_idx == Some(idx);
+        let hovered = hovered_idx.contains(&Some(idx));
 
         if btn.style == ButtonStyle::Slider {
             canvas.fill_rounded_rect(x, y, bw, bh, 12.0, Rgba::CARD_BG);
@@ -797,7 +797,7 @@ pub fn render_wrist_watch(
     hmd_battery: Option<u8>,
     session_secs: u64,
     buttons: &[UiButton<WristWatchAction>],
-    hovered_idx: Option<usize>,
+    hovered_idx: [Option<usize>; 2],
 ) -> Vec<u8> {
     let mut canvas = UiCanvas::new(WRIST_TEX_W, WRIST_TEX_H);
     let w = WRIST_TEX_W as f32;
@@ -845,7 +845,7 @@ pub fn render_wrist_watch(
         let y = btn.rect_uv[1] * h;
         let bw = (btn.rect_uv[2] - btn.rect_uv[0]) * w;
         let bh = (btn.rect_uv[3] - btn.rect_uv[1]) * h;
-        let hovered = hovered_idx == Some(idx);
+        let hovered = hovered_idx.contains(&Some(idx));
         let (bg, border, fg) = button_colors(btn.style, hovered);
 
         canvas.fill_rounded_rect(x, y, bw, bh, 20.0, bg);
@@ -1000,7 +1000,7 @@ pub fn build_wrist_menu_buttons(
 pub fn render_wrist_menu(
     status: &HostSystemStatus,
     buttons: &[UiButton<WristMenuAction>],
-    hovered_idx: Option<usize>,
+    hovered_idx: [Option<usize>; 2],
 ) -> Vec<u8> {
     let mut canvas = UiCanvas::new(WRIST_MENU_TEX_W, WRIST_MENU_TEX_H);
     let w = WRIST_MENU_TEX_W as f32;
@@ -1031,7 +1031,7 @@ pub fn render_wrist_menu(
         let y = btn.rect_uv[1] * h;
         let bw = (btn.rect_uv[2] - btn.rect_uv[0]) * w;
         let bh = (btn.rect_uv[3] - btn.rect_uv[1]) * h;
-        let hovered = hovered_idx == Some(idx);
+        let hovered = hovered_idx.contains(&Some(idx));
 
         if btn.style == ButtonStyle::Slider {
             canvas.fill_rounded_rect(x, y, bw, bh, 12.0, Rgba::CARD_BG);
@@ -1165,7 +1165,7 @@ pub fn build_picker_buttons(
 pub fn render_source_picker(
     title: &str,
     buttons: &[UiButton<PickerAction>],
-    hovered_idx: Option<usize>,
+    hovered_idx: [Option<usize>; 2],
 ) -> Vec<u8> {
     let mut canvas = UiCanvas::new(PICKER_TEX_W, PICKER_TEX_H);
     let w = PICKER_TEX_W as f32;
@@ -1180,7 +1180,7 @@ pub fn render_source_picker(
         let y = btn.rect_uv[1] * h;
         let bw = (btn.rect_uv[2] - btn.rect_uv[0]) * w;
         let bh = (btn.rect_uv[3] - btn.rect_uv[1]) * h;
-        let hovered = hovered_idx == Some(idx);
+        let hovered = hovered_idx.contains(&Some(idx));
         let (bg, border, fg) = button_colors(btn.style, hovered);
 
         canvas.fill_rounded_rect(x, y, bw, bh, 11.0, bg);
@@ -1998,7 +1998,7 @@ pub fn draw_keyboard_button(
 pub fn render_keyboard(
     mode: KeyboardMode,
     buttons: &[UiButton<KeyboardAction>],
-    hovered_idx: Option<usize>,
+    hovered_idx: [Option<usize>; 2],
 ) -> Vec<u8> {
     let tex = keyboard_tex_size(mode);
     let mut canvas = UiCanvas::new(tex.x, tex.y);
@@ -2013,7 +2013,7 @@ pub fn render_keyboard(
     canvas.stroke_rounded_rect(5.0, deck_y, w - 10.0, h - deck_y - 4.0, 16.0, 1.3, Rgba::PANEL_BORDER);
 
     for (idx, btn) in buttons.iter().enumerate() {
-        draw_keyboard_button(&mut canvas, btn, hovered_idx == Some(idx));
+        draw_keyboard_button(&mut canvas, btn, hovered_idx.contains(&Some(idx)));
     }
 
     canvas.pixels
@@ -2137,7 +2137,7 @@ pub fn draw_numpad_button(canvas: &mut UiCanvas, btn: &UiButton<NumpadAction>, h
     }
 }
 
-pub fn render_numpad(buttons: &[UiButton<NumpadAction>], hovered_idx: Option<usize>) -> Vec<u8> {
+pub fn render_numpad(buttons: &[UiButton<NumpadAction>], hovered_idx: [Option<usize>; 2]) -> Vec<u8> {
     let mut canvas = UiCanvas::new(NUMPAD_TEX_W, NUMPAD_TEX_H);
     let w = NUMPAD_TEX_W as f32;
     let h = NUMPAD_TEX_H as f32;
@@ -2159,7 +2159,7 @@ pub fn render_numpad(buttons: &[UiButton<NumpadAction>], hovered_idx: Option<usi
     canvas.draw_line(14.0, 0.152 * h, w - 14.0, 0.152 * h, 1.0, Rgba::PANEL_BORDER);
 
     for (idx, btn) in buttons.iter().enumerate() {
-        draw_numpad_button(&mut canvas, btn, hovered_idx == Some(idx));
+        draw_numpad_button(&mut canvas, btn, hovered_idx.contains(&Some(idx)));
     }
 
     canvas.pixels
@@ -2248,7 +2248,7 @@ pub fn render_metrics_panel(
     atlas_res: alvr_common::glam::UVec2,
     active_panels: usize,
     buttons: &[UiButton<MetricsAction>],
-    hovered_idx: Option<usize>,
+    hovered_idx: [Option<usize>; 2],
 ) -> Vec<u8> {
     let mut canvas = UiCanvas::new(METRICS_TEX_W, METRICS_TEX_H);
     let w = METRICS_TEX_W as f32;
@@ -2266,7 +2266,7 @@ pub fn render_metrics_panel(
         let y = btn.rect_uv[1] * h;
         let bw = (btn.rect_uv[2] - btn.rect_uv[0]) * w;
         let bh = (btn.rect_uv[3] - btn.rect_uv[1]) * h;
-        let hovered = hovered_idx == Some(idx);
+        let hovered = hovered_idx.contains(&Some(idx));
         let (bg, border, fg) = button_colors(btn.style, hovered);
         canvas.fill_rounded_rect(x, y, bw, bh, 10.0, bg);
         if let Some(b) = border {
@@ -2761,7 +2761,7 @@ pub fn build_global_settings_buttons(
 pub fn render_global_settings(
     tab: SettingsTab,
     buttons: &[UiButton<GlobalSettingsAction>],
-    hovered_idx: Option<usize>,
+    hovered_idx: [Option<usize>; 2],
 ) -> Vec<u8> {
     let mut canvas = UiCanvas::new(GLOBAL_SETTINGS_TEX_W, GLOBAL_SETTINGS_TEX_H);
     let w = GLOBAL_SETTINGS_TEX_W as f32;
@@ -2851,7 +2851,7 @@ pub fn render_global_settings(
         let y = btn.rect_uv[1] * h;
         let bw = (btn.rect_uv[2] - btn.rect_uv[0]) * w;
         let bh = (btn.rect_uv[3] - btn.rect_uv[1]) * h;
-        let hovered = hovered_idx == Some(idx);
+        let hovered = hovered_idx.contains(&Some(idx));
 
         if btn.style == ButtonStyle::Slider {
             canvas.fill_rounded_rect(x, y, bw, bh, 12.0, Rgba::CARD_BG);
@@ -2985,7 +2985,7 @@ mod tests {
                 alvr_common::glam::UVec2::new(2560, 1440),
                 1,
                 &metrics_btns,
-                None,
+                [None; 2],
             )
             .len(),
             (METRICS_TEX_W * METRICS_TEX_H * 4) as usize
@@ -3003,13 +3003,13 @@ mod tests {
                 assert_eq!(hit_test_buttons(&gs_btns, center).map(|(idx, _)| idx), Some(i));
             }
             assert_eq!(
-                render_global_settings(tab, &gs_btns, Some(2)).len(),
+                render_global_settings(tab, &gs_btns, [Some(2), None]).len(),
                 (GLOBAL_SETTINGS_TEX_W * GLOBAL_SETTINGS_TEX_H * 4) as usize
             );
         }
 
-        assert_eq!(render_toolbar(&rail, Some(0)).len(), (TOOLBAR_TEX_W * TOOLBAR_TEX_H * 4) as usize);
-        assert_eq!(render_panel_settings(&inspector, Some(8)).len(), (SETTINGS_TEX_W * SETTINGS_TEX_H * 4) as usize);
+        assert_eq!(render_toolbar(&rail, [Some(0), None]).len(), (TOOLBAR_TEX_W * TOOLBAR_TEX_H * 4) as usize);
+        assert_eq!(render_panel_settings(&inspector, [Some(8), Some(9)]).len(), (SETTINGS_TEX_W * SETTINGS_TEX_H * 4) as usize);
     }
 
     #[test]
@@ -3041,7 +3041,7 @@ mod tests {
                     );
                 }
                 let tex = keyboard_tex_size(mode);
-                let px = render_keyboard(mode, &btns, Some(0));
+                let px = render_keyboard(mode, &btns, [Some(0), Some(15)]);
                 assert_eq!(px.len(), (tex.x * tex.y * 4) as usize);
             }
         }
@@ -3056,7 +3056,7 @@ mod tests {
             assert_eq!(hit_test_buttons(&np_btns, center).map(|(idx, _)| idx), Some(i));
         }
         assert_eq!(
-            render_numpad(&np_btns, Some(5)).len(),
+            render_numpad(&np_btns, [Some(5), Some(9)]).len(),
             (NUMPAD_TEX_W * NUMPAD_TEX_H * 4) as usize
         );
     }

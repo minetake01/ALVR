@@ -423,7 +423,7 @@ impl OverlayHostConfig {
             dominant_hand: DominantHand::Right,
             right_click_mode: RightClickMode::TouchModTrigger,
             reduced_motion: false,
-            pointer_smoothing: 0.25,
+            pointer_smoothing: 0.40,
             scroll_speed: 0.28,
             glance_sensitivity: GlanceSensitivity::Normal,
             wrist_scale: 1.0,

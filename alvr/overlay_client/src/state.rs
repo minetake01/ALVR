@@ -4,7 +4,7 @@ use crate::{
         panel_size_meters, resolve_panel_world_pose, spawn_pose_in_front_of_head,
     },
     input_mask::{HandSide, InputMaskState},
-    motion::{MotionChannel, MotionSpec, TactilePress, apply_origin_motion},
+    motion::{MotionChannel, MotionSpec, OneEuroRayFilter, TactilePress, apply_origin_motion},
     storage,
     ui_canvas::UiCanvas,
     ui_widgets::{
@@ -73,6 +73,8 @@ const NOTIF_SIZE_M: Vec2 = Vec2::new(0.33, 0.072);
 pub struct HandOverlayInput {
     pub aim_pose: Option<Pose>,
     pub wrist_pose: Option<Pose>,
+    /// Analog trigger pull (`0.0..=1.0`) for pre-click pointer stabilization.
+    pub primary_trigger: f32,
     pub primary_click: bool,
     pub secondary_click: bool,
     /// Capacitive touch on primary face button (Right A touch / Left X touch) for right-click mod.
@@ -143,12 +145,24 @@ pub struct RenderUiSurface {
     pub upload: Option<SurfaceUpload>,
 }
 
-/// Cached unhovered base buffer + active display buffer for O(1) incremental hover updates.
+/// Canonicalizes a two-hand hover pair (deduplicated, sorted) so hand order never triggers
+/// redundant redraws and both hands can highlight distinct buttons simultaneously.
+fn canonical_hover_pair(h: [Option<usize>; 2]) -> [Option<usize>; 2] {
+    match h {
+        [Some(a), Some(b)] if a == b => [Some(a), None],
+        [Some(a), Some(b)] if a > b => [Some(b), Some(a)],
+        [None, Some(b)] => [Some(b), None],
+        other => other,
+    }
+}
+
+/// Cached unhovered base buffer + active display buffer for O(1) incremental hover updates
+/// supporting simultaneous dual-hand highlights.
 #[derive(Default)]
 struct SurfacePixelCache {
     tex_size: UVec2,
     base_sig: u64,
-    last_hovered: Option<usize>,
+    last_hovered: [Option<usize>; 2],
     base_pixels: Vec<u8>,
     working_pixels: Vec<u8>,
 }
@@ -158,82 +172,89 @@ impl SurfacePixelCache {
         &mut self,
         tex_size: UVec2,
         base_sig: u64,
-        hovered: Option<usize>,
+        hovered: [Option<usize>; 2],
         buttons: &[UiButton<A>],
         render_base: impl FnOnce() -> Vec<u8>,
         draw_button: impl Fn(&mut UiCanvas, &UiButton<A>, bool),
     ) -> Option<SurfaceUpload> {
+        let curr = canonical_hover_pair(hovered);
         let needs_full =
             self.tex_size != tex_size || self.base_sig != base_sig || self.base_pixels.is_empty();
         if needs_full {
             let base = render_base();
             let mut canvas = UiCanvas::from_pixels(tex_size.x, tex_size.y, base.clone());
-            if let Some(idx) = hovered
-                && let Some(btn) = buttons.get(idx)
-            {
-                for rect in btn.sub_rects_uv() {
-                    let (x, y, w, h) = button_pixel_bbox(rect, tex_size.x, tex_size.y, 3);
-                    canvas.fill_rect_replace(x, y, w, h, crate::ui_canvas::Rgba::PANEL_BG);
+            for idx in curr.into_iter().flatten() {
+                if let Some(btn) = buttons.get(idx) {
+                    for rect in btn.sub_rects_uv() {
+                        let (x, y, w, h) = button_pixel_bbox(rect, tex_size.x, tex_size.y, 3);
+                        canvas.fill_rect_replace(x, y, w, h, crate::ui_canvas::Rgba::PANEL_BG);
+                    }
+                    draw_button(&mut canvas, btn, true);
                 }
-                draw_button(&mut canvas, btn, true);
             }
             let full = canvas.pixels.clone();
             self.tex_size = tex_size;
             self.base_sig = base_sig;
-            self.last_hovered = hovered;
+            self.last_hovered = curr;
             self.base_pixels = base;
             self.working_pixels = canvas.pixels;
             return Some(SurfaceUpload::Full(full));
         }
 
-        if self.last_hovered == hovered {
+        if self.last_hovered == curr {
             return None;
         }
 
         let prev = self.last_hovered;
-        self.last_hovered = hovered;
+        self.last_hovered = curr;
 
         let working = std::mem::take(&mut self.working_pixels);
         let mut canvas = UiCanvas::from_pixels(tex_size.x, tex_size.y, working);
-        let mut patches = Vec::with_capacity(4);
+        let mut patches = Vec::with_capacity(6);
 
-        if let Some(old_idx) = prev
-            && let Some(btn) = buttons.get(old_idx)
-        {
-            for rect in btn.sub_rects_uv() {
-                let (x, y, w, h) = button_pixel_bbox(rect, tex_size.x, tex_size.y, 3);
-                canvas.copy_rect_from(&self.base_pixels, x, y, w, h);
-                if w > 0 && h > 0 {
-                    patches.push(DirtyRectPatch {
-                        x,
-                        y,
-                        width: w,
-                        height: h,
-                        rgba: canvas.extract_rect(x, y, w, h),
-                    });
+        // Unhover any buttons no longer hovered by either hand
+        for old_idx in prev.into_iter().flatten() {
+            if !curr.contains(&Some(old_idx))
+                && let Some(btn) = buttons.get(old_idx)
+            {
+                for rect in btn.sub_rects_uv() {
+                    let (x, y, w, h) = button_pixel_bbox(rect, tex_size.x, tex_size.y, 3);
+                    canvas.copy_rect_from(&self.base_pixels, x, y, w, h);
+                    if w > 0 && h > 0 {
+                        patches.push(DirtyRectPatch {
+                            x,
+                            y,
+                            width: w,
+                            height: h,
+                            rgba: canvas.extract_rect(x, y, w, h),
+                        });
+                    }
                 }
             }
         }
 
-        if let Some(new_idx) = hovered
-            && let Some(btn) = buttons.get(new_idx)
-        {
-            let rects = btn.sub_rects_uv();
-            for &rect in &rects {
-                let (x, y, w, h) = button_pixel_bbox(rect, tex_size.x, tex_size.y, 3);
-                canvas.fill_rect_replace(x, y, w, h, crate::ui_canvas::Rgba::PANEL_BG);
-            }
-            draw_button(&mut canvas, btn, true);
-            for rect in rects {
-                let (x, y, w, h) = button_pixel_bbox(rect, tex_size.x, tex_size.y, 3);
-                if w > 0 && h > 0 {
-                    patches.push(DirtyRectPatch {
-                        x,
-                        y,
-                        width: w,
-                        height: h,
-                        rgba: canvas.extract_rect(x, y, w, h),
-                    });
+        // Hover any newly hovered buttons
+        for new_idx in curr.into_iter().flatten() {
+            if !prev.contains(&Some(new_idx))
+                && let Some(btn) = buttons.get(new_idx)
+            {
+                let rects = btn.sub_rects_uv();
+                for &rect in &rects {
+                    let (x, y, w, h) = button_pixel_bbox(rect, tex_size.x, tex_size.y, 3);
+                    canvas.fill_rect_replace(x, y, w, h, crate::ui_canvas::Rgba::PANEL_BG);
+                }
+                draw_button(&mut canvas, btn, true);
+                for rect in rects {
+                    let (x, y, w, h) = button_pixel_bbox(rect, tex_size.x, tex_size.y, 3);
+                    if w > 0 && h > 0 {
+                        patches.push(DirtyRectPatch {
+                            x,
+                            y,
+                            width: w,
+                            height: h,
+                            rgba: canvas.extract_rect(x, y, w, h),
+                        });
+                    }
                 }
             }
         }
@@ -333,7 +354,10 @@ pub struct OverlayManager {
     global_settings_pose: Pose,
     low_battery_alerted: bool,
     next_local_notif_id: u64,
-    smoothed_rays: [Option<Ray>; 2],
+    ray_filters: [OneEuroRayFilter; 2],
+    /// `(overlay_id, anchor_uv, drag_unlocked)` click-lock deadzone while primary mouse is held.
+    click_anchor: [Option<(OverlayId, Vec2, bool)>; 2],
+    last_sent_panel_uv: [Option<(OverlayId, Vec2)>; 2],
 
     // Client overlay UI states
     wrist_gaze_enter_since: Option<Instant>,
@@ -459,7 +483,9 @@ impl OverlayManager {
             global_settings_pose: Pose::IDENTITY,
             low_battery_alerted: false,
             next_local_notif_id: 900_000,
-            smoothed_rays: [None; 2],
+            ray_filters: [OneEuroRayFilter::default(); 2],
+            click_anchor: [None; 2],
+            last_sent_panel_uv: [None; 2],
             wrist_gaze_enter_since: None,
             wrist_visible_until: None,
             wrist_menu_open: false,
@@ -1251,7 +1277,9 @@ impl OverlayManager {
             };
 
             let Some(aim_pose) = hand.aim_pose else {
-                self.smoothed_rays[hand_idx] = None;
+                self.ray_filters[hand_idx].reset();
+                self.click_anchor[hand_idx] = None;
+                self.last_sent_panel_uv[hand_idx] = None;
                 self.hovered_panel[hand_idx] = None;
                 self.hovered_ui[hand_idx] = None;
                 self.active_lasers[hand_idx] = None;
@@ -1260,19 +1288,13 @@ impl OverlayManager {
                 continue;
             };
             let raw_ray = Ray::from_openxr_pose(aim_pose);
-            let smooth = self.prefs.pointer_smoothing.clamp(0.0, 0.80);
-            let ray = if smooth > 0.01
-                && let Some(prev) = self.smoothed_rays[hand_idx]
-            {
-                let alpha = (1.0 - smooth * 0.82).clamp(0.15, 1.0);
-                Ray {
-                    origin: prev.origin.lerp(raw_ray.origin, alpha),
-                    dir: prev.dir.lerp(raw_ray.dir, alpha).normalize_or_zero(),
-                }
-            } else {
-                raw_ray
-            };
-            self.smoothed_rays[hand_idx] = Some(ray);
+            let smooth_strength = (self.prefs.pointer_smoothing / 0.80).clamp(0.0, 1.0);
+            let ray = self.ray_filters[hand_idx].update(
+                now,
+                raw_ray,
+                smooth_strength,
+                hand.primary_trigger,
+            );
 
             let mut best: Option<RayTarget> = None;
             let mut consider = |candidate: RayTarget| {
@@ -1366,9 +1388,11 @@ impl OverlayManager {
             match best {
                 Some(RayTarget::Ui(kind, hit)) => {
                     captured[hand_idx] = true;
+                    self.click_anchor[hand_idx] = None;
+                    self.last_sent_panel_uv[hand_idx] = None;
                     self.hovered_panel[hand_idx] = None;
                     self.active_lasers[hand_idx] = Some(LaserVisual {
-                        origin: ray.origin,
+                        origin: raw_ray.origin,
                         target: hit.world_point,
                         pressing: primary_now,
                         press_t,
@@ -1430,7 +1454,7 @@ impl OverlayManager {
                     self.hovered_ui[hand_idx] = None;
                     self.hovered_panel[hand_idx] = Some((overlay_id, hit));
                     self.active_lasers[hand_idx] = Some(LaserVisual {
-                        origin: ray.origin,
+                        origin: raw_ray.origin,
                         target: hit.world_point,
                         pressing: primary_now,
                         press_t,
@@ -1453,14 +1477,56 @@ impl OverlayManager {
                             two_hand_base_width: base_w,
                         });
                     } else if self.grab.as_ref().is_none_or(|g| g.hand != side) {
-                        self.pending_packets
-                            .push(OverlayClientPacket::Pointer(OverlayPointerEvent::Move {
-                                overlay_id,
-                                uv: hit.uv,
-                            }));
+                        // Click-lock micro-drag deadzone: prevents trigger-pull tremor from
+                        // turning clicks on small desktop controls into accidental micro-drags.
+                        let src_res = self.source_resolution_for(overlay_id);
+                        let effective_uv = if primary_now && !primary_just_pressed {
+                            if let Some((anc_id, anc_uv, drag_unlocked)) =
+                                &mut self.click_anchor[hand_idx]
+                                && *anc_id == overlay_id
+                            {
+                                if !*drag_unlocked && smooth_strength > 0.01 {
+                                    let delta_px = ((hit.uv - *anc_uv)
+                                        * Vec2::new(src_res.x as f32, src_res.y as f32))
+                                    .length();
+                                    let deadzone_px = 4.0 + 8.0 * smooth_strength;
+                                    if delta_px >= deadzone_px {
+                                        *drag_unlocked = true;
+                                    }
+                                }
+                                if *drag_unlocked || smooth_strength <= 0.01 {
+                                    hit.uv
+                                } else {
+                                    *anc_uv
+                                }
+                            } else {
+                                hit.uv
+                            }
+                        } else {
+                            hit.uv
+                        };
+
+                        let should_send_move = match self.last_sent_panel_uv[hand_idx] {
+                            Some((prev_id, prev_uv))
+                                if prev_id == overlay_id
+                                    && (effective_uv - prev_uv).length_squared() < 1e-8 =>
+                            {
+                                false
+                            }
+                            _ => true,
+                        };
+                        if should_send_move {
+                            self.last_sent_panel_uv[hand_idx] = Some((overlay_id, effective_uv));
+                            self.pending_packets.push(OverlayClientPacket::Pointer(
+                                OverlayPointerEvent::Move {
+                                    overlay_id,
+                                    uv: effective_uv,
+                                },
+                            ));
+                        }
 
                         // Trigger click with Right-Click Modifier (Touch A/X + Trigger or Click A/X + Trigger)
-                        if primary_now && !self.prev_primary[hand_idx] {
+                        if primary_just_pressed {
                             let use_right = match self.prefs.right_click_mode {
                                 RightClickMode::TouchModTrigger => hand.right_click_touch_mod,
                                 RightClickMode::ClickModTrigger => hand.right_click_press_mod,
@@ -1472,6 +1538,7 @@ impl OverlayManager {
                                 MouseButton::Left
                             };
                             self.active_mouse_btn[hand_idx] = Some(btn);
+                            self.click_anchor[hand_idx] = Some((overlay_id, hit.uv, false));
                             self.pending_packets.push(OverlayClientPacket::Pointer(
                                 OverlayPointerEvent::Button {
                                     overlay_id,
@@ -1484,10 +1551,18 @@ impl OverlayManager {
                             let btn = self.active_mouse_btn[hand_idx]
                                 .take()
                                 .unwrap_or(MouseButton::Left);
+                            let release_uv = match self.click_anchor[hand_idx].take() {
+                                Some((anc_id, anc_uv, false))
+                                    if anc_id == overlay_id && smooth_strength > 0.01 =>
+                                {
+                                    anc_uv
+                                }
+                                _ => hit.uv,
+                            };
                             self.pending_packets.push(OverlayClientPacket::Pointer(
                                 OverlayPointerEvent::Button {
                                     overlay_id,
-                                    uv: hit.uv,
+                                    uv: release_uv,
                                     button: btn,
                                     pressed: false,
                                 },
@@ -1532,6 +1607,8 @@ impl OverlayManager {
                             },
                         ));
                     }
+                    self.click_anchor[hand_idx] = None;
+                    self.last_sent_panel_uv[hand_idx] = None;
                     self.hovered_panel[hand_idx] = None;
                     self.hovered_ui[hand_idx] = None;
                     self.active_lasers[hand_idx] = None;
@@ -2365,12 +2442,19 @@ impl OverlayManager {
         let mut surfaces = Vec::new();
 
         let hovered_snapshot = self.hovered_ui;
-        let hover_for = |kind: UiSurfaceKind| -> Option<usize> {
-            hovered_snapshot
-                .iter()
-                .flatten()
-                .find(|(k, _)| *k == kind)
-                .and_then(|(_, idx)| *idx)
+        let hover_for = |kind: UiSurfaceKind| -> [Option<usize>; 2] {
+            let mut out = [None; 2];
+            for (i, slot) in hovered_snapshot.iter().enumerate() {
+                if let Some((k, idx)) = slot
+                    && *k == kind
+                {
+                    out[i] = *idx;
+                }
+            }
+            canonical_hover_pair(out)
+        };
+        let hover_sig = |h: [Option<usize>; 2]| -> u64 {
+            (h[0].map_or(999, |i| i as u64) << 16) | h[1].map_or(999, |i| i as u64)
         };
 
         // 1. Panel Control Rail
@@ -2397,7 +2481,7 @@ impl OverlayManager {
                     hash_str(&tag),
                     extras.pinned as u64,
                     settings_open as u64,
-                    hovered.map_or(999, |i| i as u64),
+                    hover_sig(hovered),
                 ]);
                 if sig != self.last_toolbar_sig {
                     self.last_toolbar_sig = sig;
@@ -2452,7 +2536,7 @@ impl OverlayManager {
                     (panel.width_meters * 100.0) as u64,
                     (panel.opacity * 100.0) as u64,
                     curve_bucket,
-                    hovered.map_or(999, |i| i as u64),
+                    hover_sig(hovered),
                 ]);
                 if sig != self.last_settings_sig {
                     self.last_settings_sig = sig;
@@ -2502,7 +2586,7 @@ impl OverlayManager {
                 self.hmd_battery_percent.unwrap_or(255) as u64,
                 session_mins,
                 hash_str(&self.system_status.local_time_hhmm),
-                hovered.map_or(999, |i| i as u64),
+                hover_sig(hovered),
             ]);
             let updated_rgba = if sig != self.last_wrist_sig {
                 self.last_wrist_sig = sig;
@@ -2553,7 +2637,7 @@ impl OverlayManager {
                 self.metrics_open as u64,
                 self.global_settings_open as u64,
                 self.panels.len() as u64,
-                hovered.map_or(999, |i| i as u64),
+                hover_sig(hovered),
             ]);
             let updated_rgba = if sig != self.last_wrist_menu_sig {
                 self.last_wrist_menu_sig = sig;
@@ -2601,7 +2685,7 @@ impl OverlayManager {
                     self.picker_page as u64,
                     self.available_sources.len() as u64,
                     hash_str(title),
-                    hovered.map_or(999, |i| i as u64),
+                    hover_sig(hovered),
                 ]);
                 if sig != self.last_picker_sig {
                     self.last_picker_sig = sig;
@@ -2646,7 +2730,7 @@ impl OverlayManager {
                 base_sig,
                 hovered,
                 &self.cached_kb_buttons,
-                || render_keyboard(mode, &self.cached_kb_buttons, None),
+                || render_keyboard(mode, &self.cached_kb_buttons, [None; 2]),
                 draw_keyboard_button,
             );
             let (pose, size, opacity) =
@@ -2680,7 +2764,7 @@ impl OverlayManager {
                 base_sig,
                 hovered,
                 &self.cached_np_buttons,
-                || render_numpad(&self.cached_np_buttons, None),
+                || render_numpad(&self.cached_np_buttons, [None; 2]),
                 draw_numpad_button,
             );
             let (pose, size, opacity) =
@@ -2721,7 +2805,7 @@ impl OverlayManager {
                 self.latency_history.len() as u64,
                 self.hmd_battery_percent.unwrap_or(255) as u64,
                 self.panels.len() as u64,
-                hovered.map_or(999, |i| i as u64),
+                hover_sig(hovered),
             ]);
             let updated_rgba = if sig != self.last_metrics_sig {
                 self.last_metrics_sig = sig;
@@ -2786,7 +2870,7 @@ impl OverlayManager {
                 (self.prefs.notification_scale * 100.0) as u64,
                 self.prefs.notification_pos as u64,
                 self.prefs.low_battery_warn_pct as u64,
-                hovered.map_or(999, |i| i as u64),
+                hover_sig(hovered),
             ]);
             let updated_rgba = if sig != self.last_global_settings_sig {
                 self.last_global_settings_sig = sig;
@@ -3185,37 +3269,53 @@ mod tests {
         let first = cache.update(
             tex,
             42,
-            Some(10),
+            [Some(10), None],
             &btns,
-            || render_keyboard(mode, &btns, None),
+            || render_keyboard(mode, &btns, [None; 2]),
             draw_keyboard_button,
         );
         assert!(matches!(first, Some(SurfaceUpload::Full(_))));
 
-        // 2. Identical hover emits None (zero CPU/GPU work)
+        // 2. Identical hover (regardless of hand slot order) emits None (zero CPU/GPU work)
         let same = cache.update(
             tex,
             42,
-            Some(10),
+            [None, Some(10)],
             &btns,
-            || render_keyboard(mode, &btns, None),
+            || render_keyboard(mode, &btns, [None; 2]),
             draw_keyboard_button,
         );
         assert!(same.is_none());
 
-        // 3. Moving hover from key 10 -> key 25 emits tiny Patches (< 5% of full texture)
+        // 3. Adding a second hand hovering key 25 while first stays on key 10 patches ONLY key 25!
+        let dual = cache.update(
+            tex,
+            42,
+            [Some(10), Some(25)],
+            &btns,
+            || render_keyboard(mode, &btns, [None; 2]),
+            draw_keyboard_button,
+        );
+        let Some(SurfaceUpload::Patches(dual_patches)) = dual else {
+            panic!("expected incremental Patch when second hand hovers a key");
+        };
+        assert_eq!(dual_patches.len(), 1);
+        let dual_reference = render_keyboard(mode, &btns, [Some(10), Some(25)]);
+        assert_eq!(cache.working_pixels, dual_reference);
+
+        // 4. Moving first hand off key 10 while second stays on key 25 patches ONLY key 10!
         let moved = cache.update(
             tex,
             42,
-            Some(25),
+            [None, Some(25)],
             &btns,
-            || render_keyboard(mode, &btns, None),
+            || render_keyboard(mode, &btns, [None; 2]),
             draw_keyboard_button,
         );
         let Some(SurfaceUpload::Patches(patches)) = moved else {
             panic!("expected incremental Patches on hover change");
         };
-        assert_eq!(patches.len(), 2);
+        assert_eq!(patches.len(), 1);
         let patch_bytes: usize = patches.iter().map(|p| p.rgba.len()).sum();
         let full_bytes = (tex.x * tex.y * 4) as usize;
         assert!(
@@ -3223,11 +3323,11 @@ mod tests {
             "patch upload ({patch_bytes} B) should be <5% of full ({full_bytes} B)"
         );
 
-        // 4. Cached working pixels must match a fresh full render with hover=Some(25)
-        let reference = render_keyboard(mode, &btns, Some(25));
+        // 5. Cached working pixels must match a fresh full render with hover=[None, Some(25)]
+        let reference = render_keyboard(mode, &btns, [None, Some(25)]);
         assert_eq!(cache.working_pixels, reference);
 
-        // 5. JIS single L-shaped Enter key hover & unhover must preserve neighboring `]` key pixels!
+        // 6. JIS single L-shaped Enter key hover & unhover must preserve neighboring `]` key pixels!
         let jis_btns = build_keyboard_buttons(
             KeyboardMode::Compact,
             KeyboardLayout::Jis,
@@ -3250,20 +3350,20 @@ mod tests {
         jis_cache.update(
             tex,
             99,
-            None,
+            [None; 2],
             &jis_btns,
-            || render_keyboard(KeyboardMode::Compact, &jis_btns, None),
+            || render_keyboard(KeyboardMode::Compact, &jis_btns, [None; 2]),
             draw_keyboard_button,
         );
         jis_cache.update(
             tex,
             99,
-            Some(enter_idx),
+            [None, Some(enter_idx)],
             &jis_btns,
-            || render_keyboard(KeyboardMode::Compact, &jis_btns, None),
+            || render_keyboard(KeyboardMode::Compact, &jis_btns, [None; 2]),
             draw_keyboard_button,
         );
-        let jis_ref = render_keyboard(KeyboardMode::Compact, &jis_btns, Some(enter_idx));
+        let jis_ref = render_keyboard(KeyboardMode::Compact, &jis_btns, [None, Some(enter_idx)]);
         assert_eq!(jis_cache.working_pixels, jis_ref);
     }
 }

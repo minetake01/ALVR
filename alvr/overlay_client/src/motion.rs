@@ -1,7 +1,9 @@
+use crate::geometry::Ray;
 use alvr_common::{
     Pose,
     glam::{Vec2, Vec3},
 };
+use std::f32::consts::TAU;
 use std::time::{Duration, Instant};
 
 /// Signature strong UI ease-out curve: `cubic-bezier(0.23, 1.0, 0.32, 1.0)`.
@@ -282,6 +284,147 @@ impl TactilePress {
     }
 }
 
+/// Frame-rate-independent One Euro Filter (Casiez et al., CHI 2012) specialized for 3D VR aiming
+/// rays. Heavily suppresses 6–12 Hz hand micro-tremor during fine aiming and trigger squeeze while
+/// dynamically raising its cutoff frequency during fast wrist flicks so large motions stay crisp.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OneEuroRayFilter {
+    state: Option<OneEuroRayState>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OneEuroRayState {
+    last_time: Instant,
+    raw_origin: Vec3,
+    raw_dir: Vec3,
+    filtered_origin: Vec3,
+    filtered_dir: Vec3,
+    /// Low-pass filtered signed linear velocity (m/s): cancels oscillatory tremor while preserving sweeps.
+    d_origin: Vec3,
+    /// Low-pass filtered signed angular velocity proxy (rad/s on unit sphere): cancels tremor, tracks flicks.
+    d_dir: Vec3,
+}
+
+impl OneEuroRayFilter {
+    pub fn reset(&mut self) {
+        self.state = None;
+    }
+
+    /// Updates the filter with a raw aiming ray.
+    /// - `strength`: normalized smoothing intensity in `0.0..=1.0` (`0.0` bypasses filtering).
+    /// - `trigger_value`: analog trigger squeeze `0.0..=1.0`; adds gentle extra stabilization
+    ///   during pre-click squeeze (`0.15..0.65`) to counter trigger-pull controller torque.
+    pub fn update(&mut self, now: Instant, raw: Ray, strength: f32, trigger_value: f32) -> Ray {
+        let s = strength.clamp(0.0, 1.0);
+        let raw_dir = raw.dir.normalize_or_zero();
+        if s <= 0.005 || raw_dir.length_squared() < 0.5 {
+            self.state = None;
+            return Ray {
+                origin: raw.origin,
+                dir: raw_dir,
+            };
+        }
+
+        let Some(prev) = self.state else {
+            self.state = Some(OneEuroRayState {
+                last_time: now,
+                raw_origin: raw.origin,
+                raw_dir,
+                filtered_origin: raw.origin,
+                filtered_dir: raw_dir,
+                d_origin: Vec3::ZERO,
+                d_dir: Vec3::ZERO,
+            });
+            return Ray {
+                origin: raw.origin,
+                dir: raw_dir,
+            };
+        };
+
+        let dt = now.saturating_duration_since(prev.last_time).as_secs_f32();
+        if dt <= 1e-6 {
+            return Ray {
+                origin: prev.filtered_origin,
+                dir: prev.filtered_dir,
+            };
+        }
+        if dt > 0.25 {
+            // Tracking pause or hand re-entry: snap cleanly without lagging from stale pose.
+            self.state = Some(OneEuroRayState {
+                last_time: now,
+                raw_origin: raw.origin,
+                raw_dir,
+                filtered_origin: raw.origin,
+                filtered_dir: raw_dir,
+                d_origin: Vec3::ZERO,
+                d_dir: Vec3::ZERO,
+            });
+            return Ray {
+                origin: raw.origin,
+                dir: raw_dir,
+            };
+        }
+
+        // Low-pass filter the SIGNED vector derivatives first (standard One Euro formulation):
+        // back-and-forth 6-12 Hz hand tremor averages to ~0 while coherent flicks build full speed.
+        let alpha_d = Self::smoothing_alpha(1.0, dt);
+        let inst_d_dir = (raw_dir - prev.raw_dir) / dt;
+        let inst_d_origin = (raw.origin - prev.raw_origin) / dt;
+
+        let d_dir = prev.d_dir.lerp(inst_d_dir, alpha_d);
+        let d_origin = prev.d_origin.lerp(inst_d_origin, alpha_d);
+        let ang_speed = d_dir.length();
+        let pos_speed = d_origin.length();
+
+        // Logarithmic min_cutoff sweep: ~1.45 Hz at s=0.5 (default), ~0.35 Hz at s=1.0 (precision)
+        let base_min_cutoff_dir = 6.0 * (0.35f32 / 6.0).powf(s);
+        // Gentle extra stabilization during analog trigger squeeze before click threshold
+        let trigger_pull = ((trigger_value - 0.15) / 0.50).clamp(0.0, 1.0);
+        let min_cutoff_dir = base_min_cutoff_dir / (1.0 + 1.4 * trigger_pull);
+        let beta_dir = 26.0 * (1.0 - 0.55 * s);
+
+        let cutoff_dir = min_cutoff_dir + beta_dir * ang_speed;
+        let alpha_dir = Self::smoothing_alpha(cutoff_dir, dt);
+
+        let min_cutoff_pos = base_min_cutoff_dir * 1.5;
+        let beta_pos = 35.0 * (1.0 - 0.55 * s);
+        let cutoff_pos = min_cutoff_pos + beta_pos * pos_speed;
+        let alpha_pos = Self::smoothing_alpha(cutoff_pos, dt);
+
+        let filtered_origin = prev.filtered_origin.lerp(raw.origin, alpha_pos);
+        let filtered_dir = prev
+            .filtered_dir
+            .lerp(raw_dir, alpha_dir)
+            .normalize_or_zero();
+        let filtered_dir = if filtered_dir.length_squared() > 0.5 {
+            filtered_dir
+        } else {
+            raw_dir
+        };
+
+        self.state = Some(OneEuroRayState {
+            last_time: now,
+            raw_origin: raw.origin,
+            raw_dir,
+            filtered_origin,
+            filtered_dir,
+            d_origin,
+            d_dir,
+        });
+
+        Ray {
+            origin: filtered_origin,
+            dir: filtered_dir,
+        }
+    }
+
+    #[inline]
+    fn smoothing_alpha(cutoff_hz: f32, dt: f32) -> f32 {
+        let tau = 1.0 / (TAU * cutoff_hz.max(1e-3));
+        1.0 / (1.0 + tau / dt)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,5 +483,89 @@ mod tests {
         assert!((scaled_bottom_y - base_bottom_y).abs() < 1e-5);
         assert_eq!(opac0, 0.0);
         assert!((size0.x - base_size.x * spec.scale_from).abs() < 1e-5);
+    }
+
+    #[test]
+    fn one_euro_filter_suppresses_hand_tremor_while_tracking_fast_flicks() {
+        let t0 = Instant::now();
+        let origin = Vec3::new(0.0, 1.4, 0.0);
+
+        // 1. 8 Hz hand tremor of +/-0.35 deg at 216 Hz input polling should be strongly attenuated
+        let mut f_216 = OneEuroRayFilter::default();
+        let amp_rad = 0.35_f32.to_radians();
+        let mut max_out_216 = 0.0_f32;
+        for i in 0..432 {
+            let t_sec = i as f32 / 216.0;
+            let yaw = amp_rad * (TAU * 8.0 * t_sec).sin();
+            let dir = Vec3::new(yaw.sin(), 0.0, -yaw.cos());
+            let out = f_216.update(
+                t0 + Duration::from_secs_f32(t_sec),
+                Ray { origin, dir },
+                0.5,
+                0.0,
+            );
+            if i >= 108 {
+                max_out_216 = max_out_216.max(out.dir.x.atan2(-out.dir.z).abs());
+            }
+        }
+        assert!(
+            max_out_216 < amp_rad * 0.30,
+            "expected >70% tremor attenuation at 216 Hz, got ratio={:.3}",
+            max_out_216 / amp_rad
+        );
+
+        // 2. Frame-rate independence: 72 Hz polling must produce nearly identical attenuation
+        let mut f_72 = OneEuroRayFilter::default();
+        let mut max_out_72 = 0.0_f32;
+        for i in 0..144 {
+            let t_sec = i as f32 / 72.0;
+            let yaw = amp_rad * (TAU * 8.0 * t_sec).sin();
+            let dir = Vec3::new(yaw.sin(), 0.0, -yaw.cos());
+            let out = f_72.update(
+                t0 + Duration::from_secs_f32(t_sec),
+                Ray { origin, dir },
+                0.5,
+                0.0,
+            );
+            if i >= 36 {
+                max_out_72 = max_out_72.max(out.dir.x.atan2(-out.dir.z).abs());
+            }
+        }
+        assert!(
+            (max_out_216 - max_out_72).abs() < amp_rad * 0.08,
+            "smoothing should be frame-rate independent: 216Hz={max_out_216:.5} vs 72Hz={max_out_72:.5}"
+        );
+
+        // 3. Fast wrist flick (30 deg over 150 ms) must stay responsive with minimal lag
+        let mut f_flick = OneEuroRayFilter::default();
+        let target_rad = 30.0_f32.to_radians();
+        let mut last_angle = 0.0_f32;
+        for i in 0..=32 {
+            let t_sec = i as f32 / 216.0;
+            let frac = (t_sec / 0.15).clamp(0.0, 1.0);
+            let yaw = target_rad * frac;
+            let dir = Vec3::new(yaw.sin(), 0.0, -yaw.cos());
+            let out = f_flick.update(
+                t0 + Duration::from_secs_f32(t_sec),
+                Ray { origin, dir },
+                0.5,
+                0.0,
+            );
+            last_angle = out.dir.x.atan2(-out.dir.z);
+        }
+        assert!(
+            last_angle > target_rad * 0.88,
+            "fast flick lagged too much: reached {:.1} deg of 30 deg",
+            last_angle.to_degrees()
+        );
+
+        // 4. Strength 0.0 bypasses smoothing completely
+        let mut f_raw = OneEuroRayFilter::default();
+        let raw = Ray {
+            origin,
+            dir: Vec3::new(0.3, -0.2, -0.9).normalize(),
+        };
+        let out = f_raw.update(t0, raw, 0.0, 0.4);
+        assert!((out.dir - raw.dir).length() < 1e-6);
     }
 }
