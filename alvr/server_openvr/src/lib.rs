@@ -706,6 +706,84 @@ extern "C" fn report_present(timestamp_ns: u64, offset_ns: u64) {
     }
 }
 
+#[cfg(windows)]
+fn sleep_precise(duration: Duration) {
+    use std::cell::Cell;
+
+    const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+    const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    const SPIN_MARGIN: Duration = Duration::from_micros(500);
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateWaitableTimerExW(
+            lp_timer_attributes: *mut c_void,
+            lp_timer_name: *const u16,
+            dw_flags: u32,
+            dw_desired_access: u32,
+        ) -> *mut c_void;
+        fn SetWaitableTimer(
+            h_timer: *mut c_void,
+            lp_due_time: *const i64,
+            l_period: i32,
+            pfn_completion_routine: *mut c_void,
+            lp_arg_to_completion_routine: *mut c_void,
+            f_resume: i32,
+        ) -> i32;
+        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+    }
+
+    thread_local! {
+        static HIGH_RES_TIMER: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
+    }
+
+    let deadline = Instant::now() + duration;
+    if let Some(sleep_part) = duration.checked_sub(SPIN_MARGIN)
+        && !sleep_part.is_zero()
+    {
+        let timer = HIGH_RES_TIMER.with(|cell| {
+            let mut h = cell.get();
+            if h.is_null() {
+                h = unsafe {
+                    CreateWaitableTimerExW(
+                        ptr::null_mut(),
+                        ptr::null(),
+                        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                        TIMER_ALL_ACCESS,
+                    )
+                };
+                cell.set(h);
+            }
+            h
+        });
+
+        if !timer.is_null() {
+            // Relative time in 100-nanosecond intervals (negative = relative).
+            let due_time = -((sleep_part.as_nanos() / 100).max(1) as i64);
+            let ok = unsafe {
+                SetWaitableTimer(timer, &due_time, 0, ptr::null_mut(), ptr::null_mut(), 0)
+            };
+            if ok != 0 {
+                unsafe { WaitForSingleObject(timer, INFINITE) };
+            } else {
+                thread::sleep(sleep_part);
+            }
+        } else {
+            thread::sleep(sleep_part);
+        }
+    }
+
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
+
+#[cfg(not(windows))]
+fn sleep_precise(duration: Duration) {
+    thread::sleep(duration);
+}
+
 #[unsafe(export_name = "WaitForVSync")]
 extern "C" fn wait_for_vsync() {
     // Default 120Hz-ish wait if StatisticsManager isn't up.
@@ -724,7 +802,7 @@ extern "C" fn wait_for_vsync() {
             .video
             .enforce_server_frame_pacing
         {
-            thread::sleep(duration);
+            sleep_precise(duration);
         } else {
             thread::yield_now();
         }

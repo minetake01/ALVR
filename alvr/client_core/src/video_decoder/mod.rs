@@ -3,7 +3,7 @@ mod android;
 
 use alvr_common::anyhow::Result;
 use alvr_session::{CodecType, MediacodecProperty};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Default, PartialEq)]
 pub struct VideoDecoderConfig {
@@ -44,6 +44,20 @@ impl VideoDecoderSource {
         #[cfg(target_os = "android")]
         {
             self.inner.dequeue_frame()
+        }
+        #[cfg(not(target_os = "android"))]
+        None
+    }
+
+    /// Wait until a decoded frame is available or `deadline` is reached.
+    #[allow(unused_variables)]
+    pub fn get_frame_blocking(
+        &mut self,
+        deadline: Instant,
+    ) -> Option<(Duration, *mut std::ffi::c_void)> {
+        #[cfg(target_os = "android")]
+        {
+            self.inner.dequeue_frame_blocking(deadline)
         }
         #[cfg(not(target_os = "android"))]
         None

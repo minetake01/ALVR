@@ -3,12 +3,12 @@ use super::{
     SHARD_COMMON_PREFIX_SIZE, ShardPrefix, SocketConnectionConfig, StreamRecvQueues,
 };
 use crate::LOCAL_IP;
-use alvr_common::{ConResult, HandleTryAgain, ToCon, anyhow::Result};
+use alvr_common::{ConResult, HandleTryAgain, anyhow::Result};
 use socket2::{MaybeUninitSlice, SockRef, Socket};
 use std::ffi::c_int;
 use std::{
     cmp::Ordering,
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     mem::MaybeUninit,
     net::{IpAddr, UdpSocket},
     ptr,
@@ -117,21 +117,91 @@ impl MultiplexedSocketWriter for MultiplexedUdpWriter {
     }
 }
 
-// We need to store the size seaparately because we use use the buffer as unallocated memory and
+const INLINE_BITSET_WORDS: usize = 4; // 256 shards inline (~350 KB frame) with zero heap allocation
+
+enum ShardBitsetStorage {
+    Inline([u64; INLINE_BITSET_WORDS]),
+    Heap(Vec<u64>),
+}
+
+struct ShardBitset {
+    storage: ShardBitsetStorage,
+    received_count: usize,
+}
+
+impl ShardBitset {
+    fn new(shards_count: usize) -> Self {
+        let words = shards_count.div_ceil(64);
+        let storage = if words <= INLINE_BITSET_WORDS {
+            ShardBitsetStorage::Inline([0; INLINE_BITSET_WORDS])
+        } else {
+            ShardBitsetStorage::Heap(vec![0; words])
+        };
+        Self {
+            storage,
+            received_count: 0,
+        }
+    }
+
+    #[inline]
+    fn words(&self) -> &[u64] {
+        match &self.storage {
+            ShardBitsetStorage::Inline(arr) => arr,
+            ShardBitsetStorage::Heap(vec) => vec,
+        }
+    }
+
+    #[inline]
+    fn words_mut(&mut self) -> &mut [u64] {
+        match &mut self.storage {
+            ShardBitsetStorage::Inline(arr) => arr,
+            ShardBitsetStorage::Heap(vec) => vec,
+        }
+    }
+
+    #[inline]
+    fn contains(&self, index: usize) -> bool {
+        let word = index / 64;
+        let bit = index % 64;
+        self.words()
+            .get(word)
+            .is_some_and(|w| (w & (1u64 << bit)) != 0)
+    }
+
+    #[inline]
+    fn insert(&mut self, index: usize) -> bool {
+        let word = index / 64;
+        let bit = index % 64;
+        let mask = 1u64 << bit;
+        let slot = &mut self.words_mut()[word];
+        if (*slot & mask) != 0 {
+            false
+        } else {
+            *slot |= mask;
+            self.received_count += 1;
+            true
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.received_count
+    }
+}
+
+// We need to store the size separately because we use the buffer as uninitialized memory and
 // the capacity cannot be set precisely.
-// Note: Why do we need to keep space for the prefix in the final buffer?
-// UDP works with discrete packets, reading must be done in a single call. There is no way to
-// preemptively discard the bytes of the prefix.
 struct InProgressPacket {
-    buffer: Vec<u8>,    // contains the prefix
+    buffer: Vec<u8>,    // contains the prefix region (0..SHARD_PREFIX_SIZE) + payload
     buffer_size: usize, // size of the packet counting prefix
     shards_count: usize,
-    received_shard_indices: HashSet<usize>,
+    received_shards: ShardBitset,
 }
 
 pub struct MultiplexedUdpReader {
     inner: Arc<Socket>,
     max_packet_size: usize,
+    recv_buffer: Vec<MaybeUninit<u8>>,
     in_progress_packets: HashMap<u16, HashMap<u32, InProgressPacket>>,
 }
 
@@ -143,17 +213,19 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
     fn recv(&mut self, stream_queues: &HashMap<u16, StreamRecvQueues>) -> ConResult {
         let max_shard_data_size = self.max_packet_size - SHARD_PREFIX_SIZE;
 
-        let discard_and_try_again = move |socket: &Socket| {
-            // Reading with any sized buffer (even 0) will consume the whole datagram
-            socket.recv(&mut []).ok();
-            alvr_common::try_again()
-        };
-
-        let mut prefix_bytes = [0; SHARD_PREFIX_SIZE];
-        let peek_size = socket_peek(&self.inner, &mut prefix_bytes)?;
-        if peek_size < SHARD_PREFIX_SIZE {
-            return discard_and_try_again(&self.inner);
+        // Single recv() syscall per datagram (avoids MSG_PEEK + recv double syscall).
+        let received_size = self
+            .inner
+            .recv(&mut self.recv_buffer)
+            .handle_try_again()?;
+        if received_size < SHARD_PREFIX_SIZE || received_size > self.max_packet_size {
+            return alvr_common::try_again();
         }
+
+        // SAFETY: `recv` initialized `0..received_size`.
+        let received = unsafe {
+            std::slice::from_raw_parts(self.recv_buffer.as_ptr().cast::<u8>(), received_size)
+        };
 
         // The values obtained from the prefix (stream ID, packet index, shards count, shard index)
         // could be corrupted somehow. This method has safety checks against corrupted values and
@@ -163,14 +235,14 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
             packet_index,
             shards_count: maybe_shards_count,
             shard_index,
-        } = ShardPrefix::read(&prefix_bytes);
+        } = ShardPrefix::read(&received[..SHARD_PREFIX_SIZE]);
 
         if maybe_shards_count == 0 {
-            return discard_and_try_again(&self.inner);
+            return alvr_common::try_again();
         }
 
         let Some(queues) = stream_queues.get(&stream_id) else {
-            return discard_and_try_again(&self.inner);
+            return alvr_common::try_again();
         };
         let in_progress_packets = self.in_progress_packets.entry(stream_id).or_default();
 
@@ -188,59 +260,53 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
             // shard could be smaller than max_shard_data_size
             buffer.clear();
             buffer.reserve(SHARD_PREFIX_SIZE + max_shard_data_size * maybe_shards_count);
+            // Initialize prefix region so set_len() never exposes uninitialized bytes.
+            buffer.resize(SHARD_PREFIX_SIZE, 0);
 
             in_progress_packets
                 .entry(packet_index)
                 .or_insert(InProgressPacket {
                     buffer,
-                    buffer_size: 0,
+                    buffer_size: SHARD_PREFIX_SIZE,
                     shards_count: maybe_shards_count,
-                    // todo: find a way to skipping this allocation
-                    received_shard_indices: HashSet::with_capacity(maybe_shards_count),
+                    received_shards: ShardBitset::new(maybe_shards_count),
                 })
         } else {
             // This branch may be hit in case the thread related to the stream hangs for some reason
-            return discard_and_try_again(&self.inner);
+            return alvr_common::try_again();
         };
 
         if shard_index >= in_progress_packet.shards_count
-            || in_progress_packet
-                .received_shard_indices
-                .contains(&shard_index)
+            || in_progress_packet.received_shards.contains(shard_index)
         {
-            return discard_and_try_again(&self.inner);
+            return alvr_common::try_again();
         }
 
-        // Note: there is no prefix offset, since we want to write the prefix too.
-        let packet_start_index = shard_index * max_shard_data_size;
+        let data = &received[SHARD_PREFIX_SIZE..];
+        let dest_offset = shard_index * max_shard_data_size;
+        let dest_end_in_spare = dest_offset + data.len();
+        let spare = in_progress_packet.buffer.spare_capacity_mut();
+        if dest_end_in_spare > spare.len() {
+            return alvr_common::try_again();
+        }
 
-        // Note: this is a MaybeUninit slice
-        let sub_buffer = &mut in_progress_packet.buffer.spare_capacity_mut()[packet_start_index..];
-
-        // Safety: bound checks lead from the previous code
-        let overwritten_data_backup: [_; SHARD_PREFIX_SIZE] =
-            sub_buffer[..SHARD_PREFIX_SIZE].try_into().unwrap();
-
-        // This call should never fail because the peek call succeded before.
-        // Note: in unexpected circumstances, here .to_con() is used not to emit TryAgain, which
-        // would mess with the state of the code. The connection would need to be closed instead.
-        // NB: the received_size contains the prefix
-        let received_size = self.inner.recv(sub_buffer).to_con()?;
-
-        // Restore backed up bytes
-        sub_buffer[..SHARD_PREFIX_SIZE].copy_from_slice(&overwritten_data_backup);
+        // SAFETY: `dest_end_in_spare <= spare.len()` and source/dest do not overlap.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                spare.as_mut_ptr().add(dest_offset).cast::<u8>(),
+                data.len(),
+            );
+        }
 
         in_progress_packet.buffer_size = usize::max(
             in_progress_packet.buffer_size,
-            packet_start_index + received_size,
+            SHARD_PREFIX_SIZE + dest_end_in_spare,
         );
-
-        in_progress_packet
-            .received_shard_indices
-            .insert(shard_index);
+        in_progress_packet.received_shards.insert(shard_index);
 
         // Check if packet is complete (and not dummy) and send
-        if in_progress_packet.received_shard_indices.len() == in_progress_packet.shards_count {
+        if in_progress_packet.received_shards.len() == in_progress_packet.shards_count {
             if let Some(mut packet) = in_progress_packets.remove(&packet_index) {
                 // All writing was done to uninit capacity, here we set the final buffer length
                 unsafe { packet.buffer.set_len(packet.buffer_size) };
@@ -286,8 +352,36 @@ pub fn split_multiplexed(
     let reader = MultiplexedUdpReader {
         inner: socket,
         max_packet_size: config.max_packet_size,
+        recv_buffer: vec![MaybeUninit::uninit(); config.max_packet_size],
         in_progress_packets: HashMap::new(),
     };
 
     Ok((writer, reader))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shard_bitset_inline_and_duplicates() {
+        let mut bs = ShardBitset::new(100);
+        assert!(matches!(bs.storage, ShardBitsetStorage::Inline(_)));
+        assert!(!bs.contains(0));
+        assert!(bs.insert(0));
+        assert!(!bs.insert(0));
+        assert!(bs.contains(0));
+        assert!(bs.insert(99));
+        assert_eq!(bs.len(), 2);
+    }
+
+    #[test]
+    fn shard_bitset_heap_for_large_frames() {
+        let mut bs = ShardBitset::new(300);
+        assert!(matches!(bs.storage, ShardBitsetStorage::Heap(_)));
+        assert!(bs.insert(299));
+        assert!(bs.contains(299));
+        assert!(!bs.contains(298));
+        assert_eq!(bs.len(), 1);
+    }
 }

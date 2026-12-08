@@ -1820,13 +1820,13 @@ pub fn session_settings_default() -> SettingsDefault {
                         variant: EncoderQualityPresetNvidiaDefaultVariant::P1,
                     },
                     tuning_preset: NvencTuningPresetDefault {
-                        variant: NvencTuningPresetDefaultVariant::LowLatency,
+                        variant: NvencTuningPresetDefaultVariant::UltraLowLatency,
                     },
                     multi_pass: NvencMultiPassDefault {
-                        variant: NvencMultiPassDefaultVariant::QuarterResolution,
+                        variant: NvencMultiPassDefaultVariant::Disabled,
                     },
                     adaptive_quantization_mode: NvencAdaptiveQuantizationModeDefault {
-                        variant: NvencAdaptiveQuantizationModeDefaultVariant::Spatial,
+                        variant: NvencAdaptiveQuantizationModeDefaultVariant::Disabled,
                     },
                     low_delay_key_frame_scale: -1,
                     refresh_rate: -1,
@@ -2240,7 +2240,7 @@ pub fn session_settings_default() -> SettingsDefault {
             },
             server_buffer_config: socket_buffer_config.clone(),
             client_buffer_config: socket_buffer_config,
-            max_queued_server_video_frames: 1024,
+            max_queued_server_video_frames: 4,
             avoid_video_glitching: false,
             minimum_idr_interval_ms: 100,
             enable_on_connect_script: false,

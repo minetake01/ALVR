@@ -381,6 +381,7 @@ void VideoEncoderNVENC::FillEncodeConfig(
     encodeConfig.rcParams.multiPass
         = static_cast<NV_ENC_MULTI_PASS>(Settings_Instance()->m_nvencMultiPass);
     encodeConfig.rcParams.lowDelayKeyFrameScale = 1;
+    encodeConfig.rcParams.zeroReorderDelay = 1;
 
     if (Settings_Instance()->m_nvencLowDelayKeyFrameScale != -1) {
         encodeConfig.rcParams.lowDelayKeyFrameScale

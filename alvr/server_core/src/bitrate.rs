@@ -192,11 +192,13 @@ impl BitrateManager {
                     packet_bytes_average * 8.0 * saturation_multiplier / network_latency_average_s;
                 bitrate_directives.scaled_calculated_throughput_bps = Some(throughput_bps);
 
-                if decoder_latency_limiter.enabled() {
-                    throughput_bps =
-                        f32::min(throughput_bps, self.dynamic_decoder_max_bytes_per_frame);
-                    bitrate_directives.decoder_latency_limiter_bps =
-                        Some(self.dynamic_decoder_max_bytes_per_frame);
+                if decoder_latency_limiter.enabled()
+                    && self.dynamic_decoder_max_bytes_per_frame < f32::MAX
+                {
+                    let max_bps = self.dynamic_decoder_max_bytes_per_frame * 8.0
+                        / f32::max(frame_interval.as_secs_f32(), 1e-6);
+                    throughput_bps = f32::min(throughput_bps, max_bps);
+                    bitrate_directives.decoder_latency_limiter_bps = Some(max_bps);
                 }
 
                 if let Switch::Enabled(max_ms) = max_network_latency_ms {

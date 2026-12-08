@@ -24,7 +24,7 @@ use std::{
     ptr,
     sync::{Arc, Weak},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 struct FakeThreadSafe<T>(T);
@@ -55,7 +55,7 @@ impl VideoDecoderSink {
             return Ok(false);
         };
 
-        match decoder.dequeue_input_buffer(Duration::ZERO) {
+        match decoder.dequeue_input_buffer(Duration::from_millis(2)) {
             Ok(DequeuedInputBufferResult::Buffer(mut buffer)) => {
                 unsafe {
                     ptr::copy_nonoverlapping(
@@ -90,6 +90,7 @@ pub struct VideoDecoderSource {
     running: Arc<RelaxedAtomic>,
     dequeue_thread: Option<JoinHandle<()>>,
     image_queue: Arc<Mutex<VecDeque<QueuedImage>>>,
+    frame_available: Arc<Condvar>,
     config: VideoDecoderConfig,
     buffering_running_average: f32,
 }
@@ -100,6 +101,20 @@ impl VideoDecoderSource {
     // The application MUST finish using the returned buffer before calling this function again
     pub fn dequeue_frame(&mut self) -> Option<(Duration, *mut c_void)> {
         let mut image_queue_lock = self.image_queue.lock();
+        Self::dequeue_frame_locked(
+            &mut image_queue_lock,
+            &self.config,
+            &mut self.buffering_running_average,
+        )
+    }
+
+    // Block until a decoded frame is available or `deadline` is reached.
+    // The application MUST finish using the returned buffer before calling this function again.
+    pub fn dequeue_frame_blocking(
+        &mut self,
+        deadline: Instant,
+    ) -> Option<(Duration, *mut c_void)> {
+        let mut image_queue_lock = self.image_queue.lock();
 
         if let Some(queued_image) = image_queue_lock.front()
             && queued_image.in_use
@@ -108,11 +123,44 @@ impl VideoDecoderSource {
             image_queue_lock.pop_front();
         }
 
+        while image_queue_lock.is_empty() && self.running.value() {
+            if self
+                .frame_available
+                .wait_until(&mut image_queue_lock, deadline)
+                .timed_out()
+            {
+                break;
+            }
+        }
+
+        Self::dequeue_frame_locked(
+            &mut image_queue_lock,
+            &self.config,
+            &mut self.buffering_running_average,
+        )
+    }
+
+    fn dequeue_frame_locked(
+        image_queue_lock: &mut VecDeque<QueuedImage>,
+        config: &VideoDecoderConfig,
+        buffering_running_average: &mut f32,
+    ) -> Option<(Duration, *mut c_void)> {
+        if let Some(queued_image) = image_queue_lock.front()
+            && queued_image.in_use
+        {
+            // image is released and ready to be reused by the decoder
+            image_queue_lock.pop_front();
+        }
+
         // use running average to give more weight to recent samples
-        self.buffering_running_average = self.buffering_running_average
-            * self.config.buffering_history_weight
-            + image_queue_lock.len() as f32 * (1. - self.config.buffering_history_weight);
-        if self.buffering_running_average > self.config.max_buffering_frames as f32 {
+        *buffering_running_average = *buffering_running_average * config.buffering_history_weight
+            + image_queue_lock.len() as f32 * (1. - config.buffering_history_weight);
+
+        let hard_cap = config.max_buffering_frames.max(1.0).ceil() as usize;
+        while image_queue_lock.len() > hard_cap {
+            image_queue_lock.pop_front();
+        }
+        if image_queue_lock.len() > 1 && *buffering_running_average > config.max_buffering_frames {
             image_queue_lock.pop_front();
         }
 
@@ -139,6 +187,7 @@ impl VideoDecoderSource {
 impl Drop for VideoDecoderSource {
     fn drop(&mut self) {
         self.running.set(false);
+        self.frame_available.notify_all();
 
         // Destruction of decoder, buffered images and ImageReader
         self.dequeue_thread.take().map(|t| t.join());
@@ -198,6 +247,7 @@ fn decoder_lifecycle(
     decoder_sink: Arc<Mutex<Option<SharedMediaCodec>>>,
     decoder_ready_notifier: Arc<Condvar>,
     image_queue: Arc<Mutex<VecDeque<QueuedImage>>>,
+    frame_available: Arc<Condvar>,
     image_reader: &mut ImageReader,
 ) -> Result<()> {
     // 2x: keep the target buffering in the middle of the max amount of queuable frames
@@ -205,6 +255,7 @@ fn decoder_lifecycle(
 
     image_reader.set_image_listener(Box::new({
         let image_queue = Arc::clone(&image_queue);
+        let frame_available = Arc::clone(&frame_available);
         move |image_reader| {
             let mut image_queue_lock = image_queue.lock();
 
@@ -226,6 +277,7 @@ fn decoder_lifecycle(
                         image,
                         in_use: false,
                     });
+                    frame_available.notify_one();
                 }
                 Ok(e) => {
                     error!("ImageReader error: {e:?}");
@@ -358,6 +410,7 @@ pub fn video_decoder_split(
     let decoder_sink = Arc::new(Mutex::new(None::<SharedMediaCodec>));
     let decoder_ready_notifier = Arc::new(Condvar::new());
     let image_queue = Arc::new(Mutex::new(VecDeque::<QueuedImage>::new()));
+    let frame_available = Arc::new(Condvar::new());
 
     let dequeue_thread = thread::spawn({
         let config = config.clone();
@@ -365,6 +418,7 @@ pub fn video_decoder_split(
         let decoder_sink = Arc::clone(&decoder_sink);
         let decoder_ready_notifier = Arc::clone(&decoder_ready_notifier);
         let image_queue = Arc::clone(&image_queue);
+        let frame_available = Arc::clone(&frame_available);
         move || {
             const MAX_BUFFERING_FRAMES: usize = 10;
             let mut image_reader = match ImageReader::new_with_usage(
@@ -391,12 +445,14 @@ pub fn video_decoder_split(
                 decoder_sink,
                 decoder_ready_notifier,
                 Arc::clone(&image_queue),
+                Arc::clone(&frame_available),
                 &mut image_reader,
             ) {
                 frame_result_callback(Err(e));
             }
 
             image_queue.lock().clear();
+            frame_available.notify_all();
         }
     });
 
@@ -418,6 +474,7 @@ pub fn video_decoder_split(
         running,
         dequeue_thread: Some(dequeue_thread),
         image_queue,
+        frame_available,
         config,
         buffering_running_average: 0.0,
     };

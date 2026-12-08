@@ -8,6 +8,13 @@ use std::{
 
 const FULL_REPORT_INTERVAL: Duration = Duration::from_millis(500);
 const EPS_INTERVAL: Duration = Duration::from_micros(1);
+// VSync phase sync targets a small decoder-queue safety margin so frames arrive just before
+// client xrWaitFrame without sitting in the decoder queue or missing VSync.
+const PHASE_SYNC_TARGET_QUEUE_MAX_S: f32 = 0.0015;
+const PHASE_SYNC_TARGET_QUEUE_RATIO: f32 = 0.15;
+const PHASE_SYNC_EMA_ALPHA: f32 = 0.15;
+const PHASE_SYNC_GAIN: f32 = 0.15;
+const PHASE_SYNC_MAX_ADJUST_S: f32 = 0.0005;
 
 pub struct HistoryFrame {
     target_timestamp: Duration,
@@ -55,6 +62,7 @@ pub struct StatisticsManager {
     motion_to_photon_latency_average: SlidingWindowAverage<Duration>,
     last_vsync_time: Instant,
     frame_interval: Duration,
+    decoder_queue_ema_s: Option<f32>,
     last_throughput_directives: BitrateDirectives,
     pending_overlay_metrics: Option<alvr_overlay_protocol::StreamMetricsSnapshot>,
 }
@@ -86,6 +94,7 @@ impl StatisticsManager {
             ),
             last_vsync_time: Instant::now(),
             frame_interval: nominal_server_frame_interval,
+            decoder_queue_ema_s: None,
             last_throughput_directives: BitrateDirectives::default(),
             pending_overlay_metrics: None,
         }
@@ -179,6 +188,7 @@ impl StatisticsManager {
     pub fn report_statistics(&mut self, client_stats: ClientStatistics) -> (Duration, Duration) {
         self.motion_to_photon_latency_average
             .submit_sample(client_stats.total_pipeline_latency);
+        self.update_vsync_phase(client_stats.video_decoder_queue);
 
         if let Some(frame) = self
             .history_buffer
@@ -323,6 +333,45 @@ impl StatisticsManager {
         self.steamvr_pipeline_latency
     }
 
+    fn update_vsync_phase(&mut self, video_decoder_queue: Duration) {
+        let frame_interval_s = self.frame_interval.as_secs_f32();
+        if frame_interval_s <= 0.0 {
+            return;
+        }
+
+        let queue_s = video_decoder_queue.as_secs_f32();
+        // Ignore severe outlier spikes (e.g. startup or temporary stalls).
+        if queue_s > frame_interval_s * 2.0 {
+            return;
+        }
+
+        let ema_s = match self.decoder_queue_ema_s {
+            Some(prev) => prev * (1.0 - PHASE_SYNC_EMA_ALPHA) + queue_s * PHASE_SYNC_EMA_ALPHA,
+            None => queue_s,
+        };
+        self.decoder_queue_ema_s = Some(ema_s);
+
+        let target_s = f32::min(
+            PHASE_SYNC_TARGET_QUEUE_MAX_S,
+            frame_interval_s * PHASE_SYNC_TARGET_QUEUE_RATIO,
+        );
+        let error_s = ema_s - target_s;
+        let adjust_s = (error_s * PHASE_SYNC_GAIN)
+            .clamp(-PHASE_SYNC_MAX_ADJUST_S, PHASE_SYNC_MAX_ADJUST_S);
+
+        if adjust_s > 0.0 {
+            // Frame arrived too early: delay server VSync slightly.
+            self.last_vsync_time += Duration::from_secs_f32(adjust_s);
+        } else if adjust_s < 0.0
+            && let Some(shifted) = self
+                .last_vsync_time
+                .checked_sub(Duration::from_secs_f32(-adjust_s))
+        {
+            // Frame arrived too close to/after xrWaitFrame: advance server VSync slightly.
+            self.last_vsync_time = shifted;
+        }
+    }
+
     // NB: this call is non-blocking, waiting should be done externally
     pub fn duration_until_next_vsync(&mut self) -> Duration {
         let now = Instant::now();
@@ -333,5 +382,48 @@ impl StatisticsManager {
         }
 
         (self.last_vsync_time + self.frame_interval).saturating_duration_since(now)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vsync_phase_sync_delays_when_decoder_queue_is_high() {
+        let frame_interval = Duration::from_secs_f32(1.0 / 90.0);
+        let mut stats = StatisticsManager::new(64, frame_interval, 2.0);
+        let initial = stats.last_vsync_time;
+
+        for _ in 0..10 {
+            stats.update_vsync_phase(Duration::from_millis(6));
+        }
+
+        assert!(stats.last_vsync_time > initial);
+    }
+
+    #[test]
+    fn vsync_phase_sync_advances_when_decoder_queue_is_zero() {
+        let frame_interval = Duration::from_secs_f32(1.0 / 90.0);
+        let mut stats = StatisticsManager::new(64, frame_interval, 2.0);
+        let initial = stats.last_vsync_time;
+
+        for _ in 0..10 {
+            stats.update_vsync_phase(Duration::ZERO);
+        }
+
+        assert!(stats.last_vsync_time < initial);
+    }
+
+    #[test]
+    fn vsync_phase_sync_ignores_large_outliers() {
+        let frame_interval = Duration::from_secs_f32(1.0 / 90.0);
+        let mut stats = StatisticsManager::new(64, frame_interval, 2.0);
+        let initial = stats.last_vsync_time;
+
+        stats.update_vsync_phase(Duration::from_millis(100));
+
+        assert_eq!(stats.last_vsync_time, initial);
+        assert!(stats.decoder_queue_ema_s.is_none());
     }
 }
