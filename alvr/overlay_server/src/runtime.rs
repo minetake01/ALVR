@@ -26,9 +26,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DEFAULT_OVERLAY_BITRATE_BPS: u32 = 25_000_000;
+const MIN_OVERLAY_BITRATE_MBPS: u32 = 10;
+const MAX_OVERLAY_BITRATE_MBPS: u32 = 100;
 const DEFAULT_MAX_FPS: u32 = 60;
-const DEFAULT_MAX_ATLAS_RES: UVec2 = UVec2::new(2560, 1440);
+const DEFAULT_MAX_ATLAS_RES: UVec2 = UVec2::new(3840, 2160);
 const SYSTEM_STATUS_INTERVAL: Duration = Duration::from_secs(2);
 const HOST_CONFIG_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -133,12 +134,23 @@ fn run_worker(
     let mut streaming_active = false;
     let mut has_captured_frame = false;
     let mut last_csd: Option<Vec<u8>> = None;
-    let mut max_fps = DEFAULT_MAX_FPS;
-    let mut max_atlas_res = DEFAULT_MAX_ATLAS_RES;
-    let mut last_status_sent = Instant::now() - SYSTEM_STATUS_INTERVAL;
-    let mut last_cfg_poll = Instant::now();
     let mut host_cfg = load_host_config(&config_dir);
     let mut last_cfg_mtime = host_config_modified_time(&config_dir);
+    let mut max_fps = host_cfg.max_fps.clamp(1, 120);
+    let mut max_atlas_res = if host_cfg.max_atlas_resolution.x >= 160
+        && host_cfg.max_atlas_resolution.y >= 160
+    {
+        host_cfg.max_atlas_resolution
+    } else {
+        DEFAULT_MAX_ATLAS_RES
+    };
+    let mut bitrate_bps =
+        host_cfg.bitrate_mbps.clamp(MIN_OVERLAY_BITRATE_MBPS, MAX_OVERLAY_BITRATE_MBPS) * 1_000_000;
+    backends
+        .capture
+        .set_sharpening(host_cfg.pre_encode_sharpening);
+    let mut last_status_sent = Instant::now() - SYSTEM_STATUS_INTERVAL;
+    let mut last_cfg_poll = Instant::now();
     let mut voice_ctrl = VoiceSessionController::new();
     let mut last_voice_status = voice_ctrl.current_status(&config_dir, &host_cfg);
     let epoch = Instant::now();
@@ -214,6 +226,7 @@ fn run_worker(
                                         &requested,
                                         max_atlas_res,
                                         max_fps,
+                                        bitrate_bps,
                                         codec,
                                         &mut packer,
                                         &mut pacer,
@@ -281,6 +294,7 @@ fn run_worker(
                         &tiles,
                         max_atlas_res,
                         max_fps,
+                        bitrate_bps,
                         codec,
                         &mut packer,
                         &mut pacer,
@@ -394,9 +408,74 @@ fn run_worker(
                 last_cfg_mtime = mtime;
                 let updated = load_host_config(&config_dir);
                 if updated != host_cfg {
+                    let prev_bitrate = bitrate_bps;
+                    let prev_res = max_atlas_res;
+                    let prev_fps = max_fps;
+                    let prev_sharp = host_cfg.pre_encode_sharpening;
+
                     host_cfg = updated;
                     voice_ctrl.on_config_updated(&host_cfg);
+
+                    bitrate_bps = host_cfg
+                        .bitrate_mbps
+                        .clamp(MIN_OVERLAY_BITRATE_MBPS, MAX_OVERLAY_BITRATE_MBPS)
+                        * 1_000_000;
+                    if host_cfg.max_atlas_resolution.x >= 160
+                        && host_cfg.max_atlas_resolution.y >= 160
+                    {
+                        max_atlas_res = host_cfg.max_atlas_resolution;
+                    }
+                    max_fps = host_cfg.max_fps.clamp(1, 120);
+
+                    if (host_cfg.pre_encode_sharpening - prev_sharp).abs() > 1e-4 {
+                        backends
+                            .capture
+                            .set_sharpening(host_cfg.pre_encode_sharpening);
+                        pacer.mark_dirty();
+                    }
+
                     (callbacks.send_control)(OverlayServerPacket::HostConfig(host_cfg.clone()));
+
+                    // Live-reconfigure active pipeline if Dashboard changed encoding parameters.
+                    if (bitrate_bps != prev_bitrate
+                        || max_atlas_res != prev_res
+                        || max_fps != prev_fps)
+                        && let Some(existing) = active_layout.as_ref()
+                    {
+                        let current_tiles: Vec<(OverlayId, CaptureSourceId)> = existing
+                            .tiles
+                            .iter()
+                            .map(|t| (t.overlay_id, t.source_id.clone()))
+                            .collect();
+                        if !current_tiles.is_empty() {
+                            if let Err(e) = reconfigure_pipeline(
+                                &current_tiles,
+                                max_atlas_res,
+                                max_fps,
+                                bitrate_bps,
+                                codec,
+                                &mut packer,
+                                &mut pacer,
+                                &mut backends,
+                                &mut active_layout,
+                                &mut last_csd,
+                                &callbacks,
+                            ) {
+                                let msg = format!("Overlay live reconfigure failed: {e:#}");
+                                error!("{msg}");
+                                (callbacks.send_control)(OverlayServerPacket::Error(msg));
+                                clear_pipeline(
+                                    &mut backends,
+                                    &mut active_layout,
+                                    &mut streaming_active,
+                                    &mut has_captured_frame,
+                                    &mut last_csd,
+                                );
+                            } else {
+                                has_captured_frame = false;
+                            }
+                        }
+                    }
                 }
             }
             if !voice_ctrl.is_busy() {
@@ -504,6 +583,7 @@ fn reconfigure_pipeline(
     requested_tiles: &[(OverlayId, CaptureSourceId)],
     max_atlas_res: UVec2,
     max_fps: u32,
+    bitrate_bps: u32,
     codec: CodecType,
     packer: &mut AtlasPacker,
     pacer: &mut FramePacer,
@@ -524,14 +604,6 @@ fn reconfigure_pipeline(
 
     let layout = packer.pack(&tile_inputs, max_atlas_res)?;
     backends.capture.configure_atlas(&layout)?;
-
-    // Choose bitrate proportionally to atlas resolution (clamped to sensible desktop range).
-    let pixels = (layout.atlas_resolution.x as u64) * (layout.atlas_resolution.y as u64);
-    let bitrate_bps = if pixels > 1920 * 1080 {
-        DEFAULT_OVERLAY_BITRATE_BPS
-    } else {
-        18_000_000
-    };
 
     backends.encoder.reconfigure(
         backends.capture.native_device(),

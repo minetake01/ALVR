@@ -158,12 +158,12 @@ impl OpenXrOverlayPipeline {
         // glass UI panels have accurate gamma and deep blacks without double-gamma washout.
         let ui_swapchain_format = graphics::swapchain_format(&gfx_ctx, &xr_session, false);
 
-        // Quest 2 (Snapdragon XR2 Gen 1) gets conservative 2560x1440@45fps defaults to preserve
-        // main 90Hz VR VPU headroom; newer headsets default to 2560x1440@60fps.
+        // Allow up to 4K atlas on Quest 2+ so single 1080p panels stay 1:1 native while 4K
+        // monitors or multi-panel layouts avoid heavy downscaling.
         let (max_atlas_res, max_fps) = match platform {
             Platform::Quest1 => (UVec2::new(1920, 1080), 30),
-            Platform::Quest2 | Platform::PicoNeo3 => (UVec2::new(2560, 1440), 45),
-            _ => (UVec2::new(2560, 1440), 60),
+            Platform::Quest2 | Platform::PicoNeo3 => (UVec2::new(3840, 2160), 45),
+            _ => (UVec2::new(3840, 2160), 60),
         };
 
         let layer_settings = supports_layer_settings.then(|| {

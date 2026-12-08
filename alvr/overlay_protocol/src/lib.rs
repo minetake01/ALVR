@@ -395,6 +395,13 @@ pub struct OverlayHostConfig {
     pub default_curved: bool,
     pub default_width_m: f32,
     pub max_fps: u32,
+    /// Target video bitrate for the overlay stream in Mbps (configurable from ALVR Dashboard).
+    pub bitrate_mbps: u32,
+    /// Maximum packed atlas resolution (1 single 1080p monitor still encodes at native 1920x1088;
+    /// higher caps prevent downscaling when displaying 4K monitors or multiple panels).
+    pub max_atlas_resolution: UVec2,
+    /// Pre-encode Contrast Adaptive Sharpening (CAS) strength (`0.0..=1.0`).
+    pub pre_encode_sharpening: f32,
     pub keyboard_mode: KeyboardMode,
     pub keyboard_layout: KeyboardLayout,
     pub keyboard_scale: f32,
@@ -430,6 +437,9 @@ impl OverlayHostConfig {
             default_curved: supports_cylinder,
             default_width_m: 1.35,
             max_fps: default_max_fps.clamp(30, 60),
+            bitrate_mbps: 40,
+            max_atlas_resolution: UVec2::new(3840, 2160),
+            pre_encode_sharpening: 0.50,
             keyboard_mode: KeyboardMode::Compact,
             keyboard_layout: KeyboardLayout::Ansi,
             keyboard_scale: 1.0,

@@ -786,11 +786,17 @@ impl OverlayManager {
             }
             OverlayServerPacket::HostConfig(cfg) => {
                 let fps_changed = self.prefs.max_fps != cfg.max_fps;
+                let res_changed = cfg.max_atlas_resolution.x >= 160
+                    && cfg.max_atlas_resolution.y >= 160
+                    && self.max_atlas_resolution != cfg.max_atlas_resolution;
+                if res_changed {
+                    self.max_atlas_resolution = cfg.max_atlas_resolution;
+                }
                 self.prefs = cfg;
                 if let Some(dir) = &self.storage_dir {
                     storage::save_prefs(dir, &self.prefs);
                 }
-                if fps_changed && self.streaming_active {
+                if (fps_changed || res_changed) && self.streaming_active {
                     self.sync_active_tiles();
                 }
             }

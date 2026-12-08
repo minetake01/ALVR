@@ -19,17 +19,17 @@ use windows::{
                 Fxc::D3DCompile,
             },
             Direct3D11::{
-                D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC,
-                D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
-                D3D11_BLEND_SRC_ALPHA, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_CPU_ACCESS_READ,
-                D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+                D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
+                D3D11_BLEND_SRC_ALPHA, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL,
+                D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD,
                 D3D11_MAPPED_SUBRESOURCE, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC,
                 D3D11_SDK_VERSION, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
                 D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_USAGE_STAGING, D3D11_VIEWPORT,
-                D3D11CreateDevice, ID3D11BlendState, ID3D11Device, ID3D11DeviceContext,
-                ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState,
-                ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+                D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11Device,
+                ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView,
+                ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
             },
             Dxgi::{
                 Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
@@ -49,9 +49,27 @@ use windows::{
 
 const NVIDIA_VENDOR_ID: u32 = 0x10DE;
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BlitConstants {
+    src_size: [f32; 2],
+    dst_size: [f32; 2],
+    cas_strength: f32,
+    is_cursor: u32,
+    _pad: [f32; 2],
+}
+
 const BLIT_HLSL: &str = r#"
 Texture2D srcTex : register(t0);
 SamplerState srcSampler : register(s0);
+
+cbuffer BlitParams : register(b0) {
+    float2 srcSize;
+    float2 dstSize;
+    float  casStrength;
+    uint   isCursor;
+    float2 _pad;
+};
 
 struct VSOut {
     float4 pos : SV_Position;
@@ -66,8 +84,80 @@ VSOut vs_main(uint vid : SV_VertexID) {
     return o;
 }
 
+static const float PI = 3.14159265359;
+
+float lanczos2_weight(float x) {
+    float ax = abs(x);
+    if (ax < 1e-5) {
+        return 1.0;
+    }
+    if (ax >= 2.0) {
+        return 0.0;
+    }
+    float px = PI * ax;
+    return (sin(px) / px) * (sin(px * 0.5) / (px * 0.5));
+}
+
+float3 sample_lanczos2(float2 uv) {
+    float2 coord = uv * srcSize - 0.5;
+    int2 base = int2(floor(coord));
+    float2 f = coord - float2(base);
+    int2 maxCoord = max(int2(srcSize) - 1, int2(0, 0));
+
+    float wx[4];
+    float wy[4];
+    [unroll] for (int i = 0; i < 4; ++i) {
+        wx[i] = lanczos2_weight(float(i - 1) - f.x);
+        wy[i] = lanczos2_weight(float(i - 1) - f.y);
+    }
+
+    float3 sum = float3(0.0, 0.0, 0.0);
+    float wsum = 0.0;
+    [unroll] for (int y = 0; y < 4; ++y) {
+        int sy = clamp(base.y + y - 1, 0, maxCoord.y);
+        [unroll] for (int x = 0; x < 4; ++x) {
+            int sx = clamp(base.x + x - 1, 0, maxCoord.x);
+            float w = wx[x] * wy[y];
+            sum += srcTex.Load(int3(sx, sy, 0)).rgb * w;
+            wsum += w;
+        }
+    }
+    return saturate(sum / max(wsum, 1e-5));
+}
+
+float3 sample_filtered(float2 uv) {
+    if (abs(srcSize.x - dstSize.x) < 0.5 && abs(srcSize.y - dstSize.y) < 0.5) {
+        int2 p = clamp(int2(uv * srcSize), int2(0, 0), max(int2(srcSize) - 1, int2(0, 0)));
+        return srcTex.Load(int3(p, 0)).rgb;
+    }
+    return sample_lanczos2(uv);
+}
+
 float4 ps_main(VSOut i) : SV_Target {
-    return srcTex.Sample(srcSampler, i.uv);
+    if (isCursor != 0) {
+        return srcTex.Sample(srcSampler, i.uv);
+    }
+
+    float3 c = sample_filtered(i.uv);
+    if (casStrength <= 0.001) {
+        return float4(c, 1.0);
+    }
+
+    // Pre-encode 5-tap AMD FidelityFX Contrast Adaptive Sharpening (CAS) in destination pixel space.
+    float2 invDst = 1.0 / max(dstSize, float2(1.0, 1.0));
+    float3 n = sample_filtered(saturate(i.uv + float2(0.0, -invDst.y)));
+    float3 s = sample_filtered(saturate(i.uv + float2(0.0,  invDst.y)));
+    float3 w = sample_filtered(saturate(i.uv + float2(-invDst.x, 0.0)));
+    float3 e = sample_filtered(saturate(i.uv + float2( invDst.x, 0.0)));
+
+    float3 mn = min(c, min(min(n, s), min(w, e)));
+    float3 mx = max(c, max(max(n, s), max(w, e)));
+    float3 amp = sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-4)));
+    float peak = -1.0 / lerp(8.0, 5.0, saturate(casStrength));
+    float3 weight = amp * peak;
+
+    float3 sharpened = saturate((c + (n + s + w + e) * weight) / (1.0 + 4.0 * weight));
+    return float4(sharpened, 1.0);
 }
 "#;
 
@@ -157,6 +247,8 @@ pub struct DxgiCaptureBackend {
     ps: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
     alpha_blend: ID3D11BlendState,
+    blit_cbuf: ID3D11Buffer,
+    cas_strength: f32,
     atlas_tex: Option<ID3D11Texture2D>,
     atlas_rtv: Option<ID3D11RenderTargetView>,
     atlas_resolution: UVec2,
@@ -178,7 +270,7 @@ impl DxgiCaptureBackend {
         let (nv_device, nv_context) = create_d3d11_device(&nv_adapter)
             .context("Failed to create D3D11 device on NVIDIA adapter")?;
 
-        let (vs, ps, sampler, alpha_blend) = create_blit_pipeline(&nv_device)?;
+        let (vs, ps, sampler, alpha_blend, blit_cbuf) = create_blit_pipeline(&nv_device)?;
 
         let mut backend = Self {
             factory,
@@ -189,6 +281,8 @@ impl DxgiCaptureBackend {
             ps,
             sampler,
             alpha_blend,
+            blit_cbuf,
+            cas_strength: 0.50,
             atlas_tex: None,
             atlas_rtv: None,
             atlas_resolution: UVec2::ZERO,
@@ -340,12 +434,56 @@ impl DxgiCaptureBackend {
         })
     }
 
+    fn update_blit_constants(
+        &self,
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+        is_cursor: bool,
+    ) {
+        let constants = BlitConstants {
+            src_size: [src_w.max(1) as f32, src_h.max(1) as f32],
+            dst_size: [dst_w.max(1) as f32, dst_h.max(1) as f32],
+            cas_strength: if is_cursor { 0.0 } else { self.cas_strength },
+            is_cursor: u32::from(is_cursor),
+            _pad: [0.0, 0.0],
+        };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            if self
+                .nv_context
+                .Map(
+                    &self.blit_cbuf,
+                    0,
+                    D3D11_MAP_WRITE_DISCARD,
+                    0,
+                    Some(&mut mapped),
+                )
+                .is_ok()
+            {
+                std::ptr::write(mapped.pData.cast::<BlitConstants>(), constants);
+                self.nv_context.Unmap(&self.blit_cbuf, 0);
+            }
+            self.nv_context
+                .PSSetConstantBuffers(0, Some(&[Some(self.blit_cbuf.clone())]));
+        }
+    }
+
     fn blit_tile_and_cursor(&self, tile: &ActiveMonitorTile) {
         let Some(rtv) = &self.atlas_rtv else {
             return;
         };
         let Some(srv) = &tile.nvidia_source_srv else {
             return;
+        };
+        let (src_w, src_h) = if let Some(tex) = &tile.nvidia_source_tex {
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            unsafe { tex.GetDesc(&mut d) };
+            (d.Width, d.Height)
+        } else {
+            let r = tile.descriptor.resolution();
+            (r.x, r.y)
         };
 
         for atlas_rect in &tile.atlas_rects {
@@ -357,6 +495,8 @@ impl DxgiCaptureBackend {
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             };
+
+            self.update_blit_constants(src_w, src_h, atlas_rect.width, atlas_rect.height, false);
 
             unsafe {
                 self.nv_context
@@ -393,6 +533,13 @@ impl DxgiCaptureBackend {
                             MaxDepth: 1.0,
                         };
 
+                        self.update_blit_constants(
+                            tile.cursor.width,
+                            tile.cursor.height,
+                            cursor_vp.Width as u32,
+                            cursor_vp.Height as u32,
+                            true,
+                        );
                         self.nv_context
                             .OMSetBlendState(&self.alpha_blend, None, 0xFFFFFFFF);
                         self.nv_context.RSSetViewports(Some(&[cursor_vp]));
@@ -415,6 +562,13 @@ impl DxgiCaptureBackend {
         let Some(srv) = &tile.nvidia_source_srv else {
             return;
         };
+        let (src_w, src_h) = if let Some(tex) = &tile.nvidia_source_tex {
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            unsafe { tex.GetDesc(&mut d) };
+            (d.Width, d.Height)
+        } else {
+            (tile.atlas_rect.width, tile.atlas_rect.height)
+        };
 
         let viewport = D3D11_VIEWPORT {
             TopLeftX: tile.atlas_rect.x as f32,
@@ -424,6 +578,14 @@ impl DxgiCaptureBackend {
             MinDepth: 0.0,
             MaxDepth: 1.0,
         };
+
+        self.update_blit_constants(
+            src_w,
+            src_h,
+            tile.atlas_rect.width,
+            tile.atlas_rect.height,
+            false,
+        );
 
         unsafe {
             self.nv_context
@@ -464,6 +626,10 @@ impl CaptureBackend for DxgiCaptureBackend {
     fn clear_atlas(&mut self) {
         self.active_tiles.clear();
         self.active_wgc_tiles.clear();
+    }
+
+    fn set_sharpening(&mut self, strength: f32) {
+        self.cas_strength = strength.clamp(0.0, 1.0);
     }
 
     fn configure_atlas(&mut self, layout: &AtlasLayout) -> Result<()> {
@@ -761,6 +927,7 @@ fn create_blit_pipeline(
     ID3D11PixelShader,
     ID3D11SamplerState,
     ID3D11BlendState,
+    ID3D11Buffer,
 )> {
     let compile = |entry: &str, target: &str| -> Result<Vec<u8>> {
         let mut blob = None;
@@ -836,7 +1003,19 @@ fn create_blit_pipeline(
     unsafe { device.CreateBlendState(&blend_desc, Some(&mut alpha_blend)) }?;
     let alpha_blend = alpha_blend.ok_or_else(|| anyhow!("CreateBlendState returned null"))?;
 
-    Ok((vs, ps, sampler, alpha_blend))
+    let cbuf_desc = D3D11_BUFFER_DESC {
+        ByteWidth: std::mem::size_of::<BlitConstants>() as u32,
+        Usage: D3D11_USAGE_DYNAMIC,
+        BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+        CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+        MiscFlags: 0,
+        StructureByteStride: 0,
+    };
+    let mut blit_cbuf = None;
+    unsafe { device.CreateBuffer(&cbuf_desc, None, Some(&mut blit_cbuf)) }?;
+    let blit_cbuf = blit_cbuf.ok_or_else(|| anyhow!("CreateBuffer returned null"))?;
+
+    Ok((vs, ps, sampler, alpha_blend, blit_cbuf))
 }
 
 fn ensure_tile_nvidia_texture(

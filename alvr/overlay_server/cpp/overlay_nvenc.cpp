@@ -61,12 +61,12 @@ void fill_overlay_encode_config(
     auto& encode_config = *init_params.encodeConfig;
     GUID codec_guid = (codec == 1) ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_H264_GUID;
 
-    // P3 + Low Latency gives crisp desktop text while keeping NVENC contention with the main VR
-    // encoder minimal on RTX GPUs.
+    // P4 + Low Latency + Full-Res 2-Pass + Spatial AQ preserves crisp desktop text edges while
+    // keeping NVENC latency low alongside the main VR encoder on RTX GPUs.
     encoder.CreateDefaultEncoderParams(
         &init_params,
         codec_guid,
-        NV_ENC_PRESET_P3_GUID,
+        NV_ENC_PRESET_P4_GUID,
         NV_ENC_TUNING_INFO_LOW_LATENCY
     );
 
@@ -80,12 +80,15 @@ void fill_overlay_encode_config(
     encode_config.gopLength = NVENC_INFINITE_GOPLENGTH;
     encode_config.frameIntervalP = 1; // No B-frames for zero reordering latency.
 
+    const uint32_t safe_fps = max_fps > 0 ? max_fps : 60;
     encode_config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
     encode_config.rcParams.averageBitRate = bitrate_bps;
     encode_config.rcParams.maxBitRate = bitrate_bps;
-    encode_config.rcParams.vbvBufferSize = bitrate_bps / (max_fps > 0 ? max_fps : 60);
+    encode_config.rcParams.vbvBufferSize = (bitrate_bps / safe_fps) * 2;
     encode_config.rcParams.vbvInitialDelay = encode_config.rcParams.vbvBufferSize;
-    encode_config.rcParams.multiPass = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
+    encode_config.rcParams.multiPass = NV_ENC_TWO_PASS_FULL_RESOLUTION;
+    encode_config.rcParams.enableAQ = 1;
+    encode_config.rcParams.aqStrength = 8;
     encode_config.rcParams.lowDelayKeyFrameScale = 1;
 
     if (codec == 1) {

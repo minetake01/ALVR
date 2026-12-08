@@ -1,9 +1,6 @@
-use alvr_common::parking_lot::Mutex;
+use alvr_common::{glam::UVec2, parking_lot::Mutex};
 use alvr_gui_common::theme;
-use alvr_overlay_protocol::{
-    DominantHand, GlanceSensitivity, KeyboardLayout, KeyboardMode, NotifPosition,
-    OverlayHostConfig, RightClickMode, VoiceLanguage, VoiceModelEngine, VoiceModelId,
-};
+use alvr_overlay_protocol::{OverlayHostConfig, VoiceLanguage, VoiceModelEngine, VoiceModelId};
 use alvr_overlay_server::{
     host_config::{host_config_modified_time, load_host_config, save_host_config},
     voice::{
@@ -189,204 +186,42 @@ impl OverlayTab {
 
             ui.add_space(10.0);
 
-            // 1. Keyboard & Input
+            // 1. Video & Encoding (PC streamer settings)
             Self::section_frame().show(ui, |ui| {
-                ui.heading("Keyboard & Interaction");
+                ui.heading("Video & Encoding");
                 ui.add_space(6.0);
-                Grid::new("overlay_kb_grid")
+                Grid::new("overlay_video_grid")
                     .num_columns(2)
                     .spacing([24.0, 8.0])
                     .show(ui, |ui| {
-                        ui.label("Keyboard Mode");
-                        ui.horizontal(|ui| {
-                            changed |= ui
-                                .selectable_value(
-                                    &mut self.config.keyboard_mode,
-                                    KeyboardMode::Compact,
-                                    "Compact 75% (Arrow cluster + Optional Numpad)",
-                                )
-                                .changed();
-                            changed |= ui
-                                .selectable_value(
-                                    &mut self.config.keyboard_mode,
-                                    KeyboardMode::FullSize,
-                                    "Full-Size 100%",
-                                )
-                                .changed();
-                        });
-                        ui.end_row();
-
-                        ui.label("Keyboard Layout");
-                        ui.horizontal(|ui| {
-                            changed |= ui
-                                .selectable_value(
-                                    &mut self.config.keyboard_layout,
-                                    KeyboardLayout::Ansi,
-                                    "ANSI (US)",
-                                )
-                                .changed();
-                            changed |= ui
-                                .selectable_value(
-                                    &mut self.config.keyboard_layout,
-                                    KeyboardLayout::Jis,
-                                    "JIS (JP 109)",
-                                )
-                                .changed();
-                        });
-                        ui.end_row();
-
-                        ui.label("Keyboard Scale");
+                        ui.label("Overlay Bitrate");
                         changed |= ui
                             .add(
-                                Slider::new(&mut self.config.keyboard_scale, 0.75..=1.30)
-                                    .fixed_decimals(2)
-                                    .suffix("x"),
+                                Slider::new(&mut self.config.bitrate_mbps, 10..=100)
+                                    .suffix(" Mbps"),
                             )
                             .changed();
                         ui.end_row();
 
-                        ui.label("Auto-Hide Keyboard");
-                        changed |= ui
-                            .checkbox(
-                                &mut self.config.keyboard_auto_hide,
-                                "Close keyboard and numpad when hiding overlays",
-                            )
-                            .changed();
-                        ui.end_row();
-
-                        ui.label("Dominant Hand");
+                        ui.label("Max Atlas Resolution");
                         ui.horizontal(|ui| {
-                            changed |= ui
-                                .selectable_value(
-                                    &mut self.config.dominant_hand,
-                                    DominantHand::Right,
-                                    "Right (Watch on Left Wrist)",
-                                )
-                                .changed();
-                            changed |= ui
-                                .selectable_value(
-                                    &mut self.config.dominant_hand,
-                                    DominantHand::Left,
-                                    "Left (Watch on Right Wrist)",
-                                )
-                                .changed();
+                            for (res, label) in [
+                                (UVec2::new(1920, 1080), "1080p (1920x1080)"),
+                                (UVec2::new(2560, 1440), "1440p (2560x1440)"),
+                                (UVec2::new(3840, 2160), "4K (3840x2160)"),
+                            ] {
+                                changed |= ui
+                                    .selectable_value(
+                                        &mut self.config.max_atlas_resolution,
+                                        res,
+                                        label,
+                                    )
+                                    .changed();
+                            }
                         });
                         ui.end_row();
 
-                        ui.label("Right-Click Mode");
-                        ui.horizontal(|ui| {
-                            changed |= ui
-                                .selectable_value(
-                                    &mut self.config.right_click_mode,
-                                    RightClickMode::TouchModTrigger,
-                                    "Touch A/X + Trigger",
-                                )
-                                .changed();
-                            changed |= ui
-                                .selectable_value(
-                                    &mut self.config.right_click_mode,
-                                    RightClickMode::ClickModTrigger,
-                                    "Click A/X + Trigger",
-                                )
-                                .changed();
-                            changed |= ui
-                                .selectable_value(
-                                    &mut self.config.right_click_mode,
-                                    RightClickMode::DirectSecondary,
-                                    "Direct B / Y",
-                                )
-                                .changed();
-                        });
-                        ui.end_row();
-
-                        ui.label("Pointer Smoothing");
-                        changed |= ui
-                            .add(
-                                Slider::new(&mut self.config.pointer_smoothing, 0.0..=0.80)
-                                    .fixed_decimals(2),
-                            )
-                            .changed();
-                        ui.end_row();
-
-                        ui.label("Scroll Speed");
-                        changed |= ui
-                            .add(
-                                Slider::new(&mut self.config.scroll_speed, 0.10..=0.60)
-                                    .fixed_decimals(2),
-                            )
-                            .changed();
-                        ui.end_row();
-                    });
-            });
-
-            ui.add_space(12.0);
-
-            // 2. Display, Wrist Watch & Notifications
-            Self::section_frame().show(ui, |ui| {
-                ui.heading("Display, Wrist Watch & Alerts");
-                ui.add_space(6.0);
-                Grid::new("overlay_disp_grid")
-                    .num_columns(2)
-                    .spacing([24.0, 8.0])
-                    .show(ui, |ui| {
-                        ui.label("Wrist Watch Gaze Angle");
-                        ui.horizontal(|ui| {
-                            changed |= ui
-                                .selectable_value(
-                                    &mut self.config.glance_sensitivity,
-                                    GlanceSensitivity::Tight,
-                                    "Tight (~14°)",
-                                )
-                                .changed();
-                            changed |= ui
-                                .selectable_value(
-                                    &mut self.config.glance_sensitivity,
-                                    GlanceSensitivity::Normal,
-                                    "Normal (~18°)",
-                                )
-                                .changed();
-                            changed |= ui
-                                .selectable_value(
-                                    &mut self.config.glance_sensitivity,
-                                    GlanceSensitivity::Wide,
-                                    "Wide (~24°)",
-                                )
-                                .changed();
-                        });
-                        ui.end_row();
-
-                        ui.label("Wrist Watch Scale");
-                        changed |= ui
-                            .add(
-                                Slider::new(&mut self.config.wrist_scale, 0.80..=1.30)
-                                    .fixed_decimals(2)
-                                    .suffix("x"),
-                            )
-                            .changed();
-                        ui.end_row();
-
-                        ui.label("Default Panel Shape");
-                        ui.horizontal(|ui| {
-                            changed |= ui
-                                .selectable_value(&mut self.config.default_curved, true, "Curved")
-                                .changed();
-                            changed |= ui
-                                .selectable_value(&mut self.config.default_curved, false, "Flat")
-                                .changed();
-                        });
-                        ui.end_row();
-
-                        ui.label("Default Panel Width");
-                        changed |= ui
-                            .add(
-                                Slider::new(&mut self.config.default_width_m, 0.80..=2.20)
-                                    .fixed_decimals(2)
-                                    .suffix(" m"),
-                            )
-                            .changed();
-                        ui.end_row();
-
-                        ui.label("Overlay Stream Max FPS");
+                        ui.label("Max FPS");
                         ui.horizontal(|ui| {
                             for fps in [30u32, 45, 60] {
                                 changed |= ui
@@ -400,74 +235,31 @@ impl OverlayTab {
                         });
                         ui.end_row();
 
-                        ui.label("UI Animations");
-                        ui.horizontal(|ui| {
-                            changed |= ui
-                                .selectable_value(
-                                    &mut self.config.reduced_motion,
-                                    false,
-                                    "Smooth",
-                                )
-                                .changed();
-                            changed |= ui
-                                .selectable_value(
-                                    &mut self.config.reduced_motion,
-                                    true,
-                                    "Instant (Reduced Motion)",
-                                )
-                                .changed();
-                        });
-                        ui.end_row();
-
-                        ui.label("Windows Toast Notifications");
-                        changed |= ui
-                            .checkbox(
-                                &mut self.config.notifications_enabled,
-                                "Forward Windows notifications into VR",
-                            )
-                            .changed();
-                        ui.end_row();
-
-                        ui.label("Toast Position");
-                        ui.horizontal(|ui| {
-                            changed |= ui
-                                .selectable_value(
-                                    &mut self.config.notification_pos,
-                                    NotifPosition::TopRight,
-                                    "Top-Right",
-                                )
-                                .changed();
-                            changed |= ui
-                                .selectable_value(
-                                    &mut self.config.notification_pos,
-                                    NotifPosition::TopCenter,
-                                    "Top-Center",
-                                )
-                                .changed();
-                            changed |= ui
-                                .selectable_value(
-                                    &mut self.config.notification_pos,
-                                    NotifPosition::BottomCenter,
-                                    "Bottom-Center",
-                                )
-                                .changed();
-                        });
-                        ui.end_row();
-
-                        ui.label("Low Battery Alert");
-                        ui.horizontal(|ui| {
-                            for (pct, lbl) in [(0u8, "Off"), (15, "15%"), (20, "20%"), (30, "30%")] {
-                                changed |= ui
-                                    .selectable_value(
-                                        &mut self.config.low_battery_warn_pct,
-                                        pct,
-                                        lbl,
-                                    )
-                                    .changed();
-                            }
-                        });
+                        ui.label("Pre-Encode Sharpening (CAS)");
+                        let mut sharp_pct = (self.config.pre_encode_sharpening * 100.0).round() as u32;
+                        if ui
+                            .add(Slider::new(&mut sharp_pct, 0..=100).suffix("%"))
+                            .changed()
+                        {
+                            self.config.pre_encode_sharpening = sharp_pct as f32 / 100.0;
+                            changed = true;
+                        }
                         ui.end_row();
                     });
+            });
+
+            ui.add_space(12.0);
+
+            // 2. Host Integration
+            Self::section_frame().show(ui, |ui| {
+                ui.heading("Host Integration");
+                ui.add_space(6.0);
+                changed |= ui
+                    .checkbox(
+                        &mut self.config.notifications_enabled,
+                        "Forward Windows toast notifications into VR",
+                    )
+                    .changed();
             });
 
             ui.add_space(12.0);

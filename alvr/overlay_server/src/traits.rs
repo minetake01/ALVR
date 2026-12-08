@@ -27,6 +27,9 @@ pub trait CaptureBackend: Send {
     /// after a failed pipeline reconfiguration).
     fn clear_atlas(&mut self);
 
+    /// Sets pre-encode Contrast Adaptive Sharpening (CAS) strength (`0.0..=1.0`).
+    fn set_sharpening(&mut self, _strength: f32) {}
+
     /// Acquires newly updated frames for active sources and composites them into the atlas surface.
     /// Returns `true` if any tile changed since the previous call (dirty frame).
     fn acquire_and_composite(&mut self, timeout_ms: u32) -> Result<bool>;
