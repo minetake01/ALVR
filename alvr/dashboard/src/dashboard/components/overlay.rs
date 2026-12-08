@@ -2,6 +2,7 @@ use alvr_common::{glam::UVec2, parking_lot::Mutex};
 use alvr_gui_common::theme;
 use alvr_overlay_protocol::{OverlayHostConfig, VoiceLanguage, VoiceModelEngine, VoiceModelId};
 use alvr_overlay_server::{
+    display_mode::primary_supported_resolutions,
     host_config::{host_config_modified_time, load_host_config, save_host_config},
     voice::{
         MicRecorder, delete_model, download_model, is_model_installed, list_input_devices,
@@ -36,6 +37,7 @@ pub struct OverlayTab {
     config: OverlayHostConfig,
     last_mtime: Option<SystemTime>,
     last_reload_check: Instant,
+    supported_primary_resolutions: Vec<UVec2>,
     mic_devices: Vec<String>,
     download_job: Option<Arc<Mutex<DownloadJobState>>>,
     test_recorder: Option<MicRecorder>,
@@ -48,12 +50,14 @@ impl OverlayTab {
         let config_dir = crate::get_filesystem_layout().config_dir;
         let config = load_host_config(&config_dir);
         let last_mtime = host_config_modified_time(&config_dir);
+        let supported_primary_resolutions = primary_supported_resolutions();
         let mic_devices = list_input_devices();
         Self {
             config_dir,
             config,
             last_mtime,
             last_reload_check: Instant::now(),
+            supported_primary_resolutions,
             mic_devices,
             download_job: None,
             test_recorder: None,
@@ -245,6 +249,64 @@ impl OverlayTab {
                             changed = true;
                         }
                         ui.end_row();
+
+                        ui.label("Use Optimal Resolution");
+                        changed |= ui
+                            .checkbox(
+                                &mut self.config.use_optimal_resolution,
+                                "Temporarily switch primary monitor resolution while connected (restores on disconnect)",
+                            )
+                            .changed();
+                        ui.end_row();
+
+                        if self.config.use_optimal_resolution {
+                            ui.label("Optimal Resolution");
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    for (res, label) in [
+                                        (UVec2::new(1920, 1080), "1920x1080 (Quest 2)"),
+                                        (UVec2::new(2560, 1440), "2560x1440 (Quest 3)"),
+                                    ] {
+                                        let supported = self.supported_primary_resolutions.is_empty()
+                                            || self.supported_primary_resolutions.contains(&res);
+                                        let selected = self.config.optimal_resolution == res;
+                                        let resp = ui.add_enabled(
+                                            supported,
+                                            egui::Button::selectable(selected, label),
+                                        );
+                                        if resp.clicked() && !selected {
+                                            self.config.optimal_resolution = res;
+                                            changed = true;
+                                        }
+                                        if !supported {
+                                            resp.on_disabled_hover_text(
+                                                "Not supported by current primary monitor (enable NVIDIA DSR or a virtual display to add this resolution).",
+                                            );
+                                        }
+                                    }
+                                    if ui.button("Refresh").clicked() {
+                                        self.supported_primary_resolutions =
+                                            primary_supported_resolutions();
+                                    }
+                                });
+                                if !self.supported_primary_resolutions.is_empty()
+                                    && !self
+                                        .supported_primary_resolutions
+                                        .contains(&self.config.optimal_resolution)
+                                {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}x{} is not supported by the current primary monitor.",
+                                            self.config.optimal_resolution.x,
+                                            self.config.optimal_resolution.y
+                                        ))
+                                        .size(12.0)
+                                        .color(theme::KO_RED),
+                                    );
+                                }
+                            });
+                            ui.end_row();
+                        }
                     });
             });
 

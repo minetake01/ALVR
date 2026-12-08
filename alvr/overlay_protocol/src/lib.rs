@@ -402,6 +402,11 @@ pub struct OverlayHostConfig {
     pub max_atlas_resolution: UVec2,
     /// Pre-encode Contrast Adaptive Sharpening (CAS) strength (`0.0..=1.0`).
     pub pre_encode_sharpening: f32,
+    /// When enabled, temporarily switches the primary Windows monitor to `optimal_resolution`
+    /// while connected and restores the original resolution on disconnect.
+    pub use_optimal_resolution: bool,
+    /// Target Windows primary monitor resolution used when `use_optimal_resolution` is enabled.
+    pub optimal_resolution: UVec2,
     pub keyboard_mode: KeyboardMode,
     pub keyboard_layout: KeyboardLayout,
     pub keyboard_scale: f32,
@@ -440,6 +445,8 @@ impl OverlayHostConfig {
             bitrate_mbps: 40,
             max_atlas_resolution: UVec2::new(3840, 2160),
             pre_encode_sharpening: 0.50,
+            use_optimal_resolution: false,
+            optimal_resolution: UVec2::new(1920, 1080),
             keyboard_mode: KeyboardMode::Compact,
             keyboard_layout: KeyboardLayout::Ansi,
             keyboard_scale: 1.0,

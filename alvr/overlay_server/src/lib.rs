@@ -1,4 +1,5 @@
 pub mod atlas;
+pub mod display_mode;
 pub mod host_config;
 pub mod nal;
 pub mod runtime;

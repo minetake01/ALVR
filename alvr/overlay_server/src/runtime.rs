@@ -1,5 +1,6 @@
 use crate::{
     atlas::{AtlasPacker, FramePacer},
+    display_mode::DisplayModeController,
     host_config::{host_config_modified_time, load_host_config, save_host_config},
     traits::{
         CaptureBackend, EncoderBackend, InputInjector, NotificationBackend, SystemStatusBackend,
@@ -153,7 +154,16 @@ fn run_worker(
     let mut last_cfg_poll = Instant::now();
     let mut voice_ctrl = VoiceSessionController::new();
     let mut last_voice_status = voice_ctrl.current_status(&config_dir, &host_cfg);
+    let mut display_mode = DisplayModeController::new(config_dir.clone());
     let epoch = Instant::now();
+
+    if host_cfg.use_optimal_resolution
+        && let Err(e) = display_mode.apply_optimal(host_cfg.optimal_resolution)
+    {
+        let msg = format!("Use optimal resolution failed: {e:#}");
+        error!("{msg}");
+        (callbacks.send_control)(OverlayServerPacket::Error(msg));
+    }
 
     // Sync initial host config & voice state to VR client (opt-in voice defaults to Disabled)
     (callbacks.send_control)(OverlayServerPacket::HostConfig(host_cfg.clone()));
@@ -412,9 +422,31 @@ fn run_worker(
                     let prev_res = max_atlas_res;
                     let prev_fps = max_fps;
                     let prev_sharp = host_cfg.pre_encode_sharpening;
+                    let prev_opt_enabled = host_cfg.use_optimal_resolution;
+                    let prev_opt_res = host_cfg.optimal_resolution;
 
                     host_cfg = updated;
                     voice_ctrl.on_config_updated(&host_cfg);
+
+                    let mut display_changed = false;
+                    if host_cfg.use_optimal_resolution != prev_opt_enabled
+                        || (host_cfg.use_optimal_resolution
+                            && host_cfg.optimal_resolution != prev_opt_res)
+                    {
+                        let res = if host_cfg.use_optimal_resolution {
+                            display_mode.apply_optimal(host_cfg.optimal_resolution)
+                        } else {
+                            display_mode.restore()
+                        };
+                        match res {
+                            Ok(changed) => display_changed = changed,
+                            Err(e) => {
+                                let msg = format!("Use optimal resolution update failed: {e:#}");
+                                error!("{msg}");
+                                (callbacks.send_control)(OverlayServerPacket::Error(msg));
+                            }
+                        }
+                    }
 
                     bitrate_bps = host_cfg
                         .bitrate_mbps
@@ -436,10 +468,17 @@ fn run_worker(
 
                     (callbacks.send_control)(OverlayServerPacket::HostConfig(host_cfg.clone()));
 
-                    // Live-reconfigure active pipeline if Dashboard changed encoding parameters.
+                    if display_changed
+                        && let Ok(sources) = backends.capture.enumerate_sources()
+                    {
+                        (callbacks.send_control)(OverlayServerPacket::AvailableSources(sources));
+                    }
+
+                    // Live-reconfigure active pipeline if Dashboard changed encoding or display mode.
                     if (bitrate_bps != prev_bitrate
                         || max_atlas_res != prev_res
-                        || max_fps != prev_fps)
+                        || max_fps != prev_fps
+                        || display_changed)
                         && let Some(existing) = active_layout.as_ref()
                     {
                         let current_tiles: Vec<(OverlayId, CaptureSourceId)> = existing
@@ -561,6 +600,9 @@ fn run_worker(
         &mut last_csd,
     );
     voice_ctrl.stop_recording();
+    if let Err(e) = display_mode.restore() {
+        error!("Failed to restore primary display resolution on shutdown: {e:#}");
+    }
     info!("Overlay server worker stopped");
 }
 
