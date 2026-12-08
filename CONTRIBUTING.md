@@ -3,17 +3,9 @@
 Everybody is welcome to contribute to ALVR. We have some rules:
 
 - Be respectful to other people
-- Respect our AI policy (below)
 - Try to adhere to our coding style (below)
 - Big PRs are difficult to review; try to break them into minimum size PRs that if merged would still leave the project in working condition
 - Creating a PR will not guarantee that it will be merged. It could be delayed or dismissed depending on the current state and direction of the project.
-- If you contributed a reasonably sized PR, you can request the contributor role on our Discord server.
-
-## AI policy
-
-We do not allow the use of LLMs or other AIs, across code, comments, documentation, descriptions, discussions, and artifacts in the ALVR repository, alvr-org GitHub organization and Discord server.
-
-We encourage non-native English speakers to do their best at communicating without the use of LLM-based translators.
 
 ## Style
 
