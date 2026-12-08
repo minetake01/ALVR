@@ -1,7 +1,7 @@
 use crate::ui_canvas::{FontWeight, IconKind, Rgba, UiCanvas};
 use alvr_common::glam::{UVec2, Vec2};
 pub use alvr_overlay_protocol::{
-    DominantHand, GlanceSensitivity, KeyboardLayout, KeyboardMode, NotifPosition,
+    DominantHand, GlanceSensitivity, KeyboardLayout, KeyboardMode, NotifPosition, OrientationMode,
     OverlayHostConfig, RightClickMode, VoiceLanguage, VoiceModelId, VoiceStatus,
 };
 use alvr_overlay_protocol::{
@@ -242,6 +242,7 @@ pub enum GlobalSettingsAction {
     SetRightClickMode(RightClickMode),
     SetReducedMotion(bool),
     SetGlanceSensitivity(GlanceSensitivity),
+    SetOrientationMode(OrientationMode),
     SetDefaultCurved(bool),
     SetMaxFps(u32),
     ToggleWristPosLocked,
@@ -2590,9 +2591,27 @@ pub fn build_global_settings_buttons(
                     if prefs.max_fps > 45 { ButtonStyle::Active } else { ButtonStyle::Subtle },
                     GlobalSettingsAction::SetMaxFps(60),
                 ),
-                // Right Col: Wrist Watch Scale + Default Panel Width
+                // Right Col: Panel Orientation Mode + Wrist Watch Scale + Default Panel Width
+                UiButton::simple(
+                    [0.525, 0.35, 0.665, 0.46],
+                    "Auto",
+                    if prefs.orientation_mode == OrientationMode::Auto { ButtonStyle::Active } else { ButtonStyle::Subtle },
+                    GlobalSettingsAction::SetOrientationMode(OrientationMode::Auto),
+                ),
+                UiButton::simple(
+                    [0.675, 0.35, 0.815, 0.46],
+                    "Horizon",
+                    if prefs.orientation_mode == OrientationMode::Horizon { ButtonStyle::Active } else { ButtonStyle::Subtle },
+                    GlobalSettingsAction::SetOrientationMode(OrientationMode::Horizon),
+                ),
+                UiButton::simple(
+                    [0.825, 0.35, 0.965, 0.46],
+                    "Head",
+                    if prefs.orientation_mode == OrientationMode::HeadAligned { ButtonStyle::Active } else { ButtonStyle::Subtle },
+                    GlobalSettingsAction::SetOrientationMode(OrientationMode::HeadAligned),
+                ),
                 UiButton {
-                    rect_uv: [0.525, 0.35, 0.965, 0.57],
+                    rect_uv: [0.525, 0.495, 0.965, 0.665],
                     extra_rect_uv: None,
                     label: "Wrist Watch Scale".into(),
                     value_text: Some(format!("{:.2}×", prefs.wrist_scale)),
@@ -2602,7 +2621,7 @@ pub fn build_global_settings_buttons(
                     action: GlobalSettingsAction::DragSlider(GlobalSliderKind::WristScale),
                 },
                 UiButton {
-                    rect_uv: [0.525, 0.61, 0.965, 0.83],
+                    rect_uv: [0.525, 0.685, 0.965, 0.855],
                     extra_rect_uv: None,
                     label: "Default Panel Width".into(),
                     value_text: Some(format!("{:.2} m", prefs.default_width_m)),
@@ -2612,7 +2631,7 @@ pub fn build_global_settings_buttons(
                     action: GlobalSettingsAction::DragSlider(GlobalSliderKind::DefaultWidth),
                 },
                 UiButton {
-                    rect_uv: [0.525, 0.855, 0.790, 0.955],
+                    rect_uv: [0.525, 0.875, 0.790, 0.955],
                     extra_rect_uv: None,
                     label: if prefs.wrist_pos_locked {
                         "Watch Locked".into()
@@ -2634,7 +2653,7 @@ pub fn build_global_settings_buttons(
                     action: GlobalSettingsAction::ToggleWristPosLocked,
                 },
                 UiButton::simple(
-                    [0.802, 0.855, 0.965, 0.955],
+                    [0.802, 0.875, 0.965, 0.955],
                     "Reset Pos",
                     ButtonStyle::Subtle,
                     GlobalSettingsAction::ResetWristOffset,
@@ -2827,6 +2846,7 @@ pub fn render_global_settings(
             canvas.draw_text_weighted("WRIST GLANCE ANGLE", 0.038 * w, 0.302 * h, 240.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
             canvas.draw_text_weighted("DEFAULT PANEL SHAPE", 0.038 * w, 0.512 * h, 240.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
             canvas.draw_text_weighted("OVERLAY STREAM MAX FPS", 0.038 * w, 0.722 * h, 260.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
+            canvas.draw_text_weighted("PANEL ORIENTATION", 0.528 * w, 0.302 * h, 240.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
         }
         SettingsTab::Keyboard => {
             canvas.draw_text_weighted("FORM FACTOR", 0.038 * w, 0.302 * h, 240.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
@@ -2845,7 +2865,7 @@ pub fn render_global_settings(
                 true,
             );
             canvas.draw_text_in_rect(
-                "Hold Grip on deck to reposition",
+                "Grip: Move • +Trig: Scale • Stick X: Tilt",
                 0.535 * w,
                 0.858 * h,
                 0.42 * w,

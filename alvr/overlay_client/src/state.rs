@@ -1,7 +1,7 @@
 use crate::{
     geometry::{
-        HitResult, Ray, face_viewer_horizon_level, intersect_ray_panel, intersect_ray_quad,
-        panel_size_meters, resolve_panel_world_pose, spawn_pose_in_front_of_head,
+        HitResult, Ray, face_viewer, intersect_ray_panel, intersect_ray_quad, panel_size_meters,
+        resolve_panel_world_pose, spawn_pose_in_front_of_head,
     },
     input_mask::{HandSide, InputMaskState},
     motion::{MotionChannel, MotionSpec, OneEuroRayFilter, TactilePress, apply_origin_motion},
@@ -371,6 +371,7 @@ pub struct OverlayManager {
     keyboard_open: bool,
     keyboard_pose: Pose,
     keyboard_move_locked: bool,
+    keyboard_tilt_rad: f32,
     numpad_open: bool,
     numpad_pose: Pose,
     numpad_move_locked: bool,
@@ -497,6 +498,7 @@ impl OverlayManager {
             keyboard_open: false,
             keyboard_pose: Pose::IDENTITY,
             keyboard_move_locked: false,
+            keyboard_tilt_rad: 0.0,
             numpad_open: false,
             numpad_pose: Pose::IDENTITY,
             numpad_move_locked: false,
@@ -770,7 +772,7 @@ impl OverlayManager {
                         source_id: primary.id.clone(),
                         visible: true,
                         anchor: OverlayAnchor::World,
-                        local_pose: spawn_pose_in_front_of_head(head_pose, 1.35),
+                        local_pose: spawn_pose_in_front_of_head(head_pose, 1.35, self.prefs.orientation_mode),
                         width_meters: self.prefs.default_width_m,
                         shape: self.default_panel_shape(),
                         opacity: 1.0,
@@ -847,7 +849,7 @@ impl OverlayManager {
                     source_id: primary.id.clone(),
                     visible: true,
                     anchor: OverlayAnchor::World,
-                    local_pose: spawn_pose_in_front_of_head(head_pose, 1.35),
+                    local_pose: spawn_pose_in_front_of_head(head_pose, 1.35, self.prefs.orientation_mode),
                     width_meters: self.prefs.default_width_m,
                     shape: self.default_panel_shape(),
                     opacity: 1.0,
@@ -885,18 +887,19 @@ impl OverlayManager {
             .map(|(i, _)| i)
             .collect();
         let count = world_indices.len();
-        let base = spawn_pose_in_front_of_head(head_pose, 1.35);
+        let base = spawn_pose_in_front_of_head(head_pose, 1.35, self.prefs.orientation_mode);
+        let fan_axis = (base.orientation * Vec3::Y).normalize_or_zero();
         for (slot, panel_idx) in world_indices.into_iter().enumerate() {
             let offset_angle = if count <= 1 {
                 0.0
             } else {
                 (slot as f32 - (count as f32 - 1.0) * 0.5) * 0.52
             };
-            let rot = Quat::from_rotation_y(-offset_angle);
+            let rot = Quat::from_axis_angle(fan_axis, -offset_angle);
             let dir = rot * (base.position - head_pose.position);
             let pos = head_pose.position + dir;
             self.panels[panel_idx].local_pose = Pose {
-                orientation: face_viewer_horizon_level(pos, head_pose.position),
+                orientation: face_viewer(pos, head_pose, self.prefs.orientation_mode),
                 position: pos,
             };
         }
@@ -931,7 +934,7 @@ impl OverlayManager {
         };
         let pos = wrist.position + wrist.orientation * Vec3::new(x_side, oy, oz);
         Some(Pose {
-            orientation: face_viewer_horizon_level(pos, head_pose.position),
+            orientation: face_viewer(pos, head_pose, self.prefs.orientation_mode),
             position: pos,
         })
     }
@@ -1183,11 +1186,14 @@ impl OverlayManager {
                                 }
                                 let new_pos =
                                     ray.origin + ray.dir * grab.distance + grab.offset_in_world;
-                                let leveled_ori =
-                                    face_viewer_horizon_level(new_pos, head_pose.position);
+                                let ori = face_viewer(
+                                    new_pos,
+                                    head_pose,
+                                    self.prefs.orientation_mode,
+                                );
                                 if panel.anchor == OverlayAnchor::World {
                                     panel.local_pose = Pose {
-                                        orientation: leveled_ori,
+                                        orientation: ori,
                                         position: new_pos,
                                     };
                                 }
@@ -1225,48 +1231,100 @@ impl OverlayManager {
                             }
                         }
                     }
-                    GrabTarget::Keyboard => {
-                        let new_pos = ray.origin + ray.dir * grab.distance + grab.offset_in_world;
-                        let leveled_ori = face_viewer_horizon_level(new_pos, head_pose.position);
-                        self.keyboard_pose = Pose {
-                            orientation: (leveled_ori * Quat::from_rotation_x(-0.28)).normalize(),
-                            position: new_pos,
+                    GrabTarget::Keyboard | GrabTarget::Numpad => {
+                        let target_pose = if matches!(grab.target, GrabTarget::Keyboard) {
+                            &mut self.keyboard_pose
+                        } else {
+                            &mut self.numpad_pose
                         };
-                    }
-                    GrabTarget::Numpad => {
-                        let new_pos = ray.origin + ray.dir * grab.distance + grab.offset_in_world;
-                        let leveled_ori = face_viewer_horizon_level(new_pos, head_pose.position);
-                        self.numpad_pose = Pose {
-                            orientation: (leveled_ori * Quat::from_rotation_x(-0.28)).normalize(),
-                            position: new_pos,
-                        };
+
+                        // Mode A: Single-Handed Grip + Trigger forward/back scale
+                        if hand.primary_click {
+                            let (anchor_pos, base_scale) = *grab
+                                .trigger_scale_anchor
+                                .get_or_insert((aim_pose.position, self.prefs.keyboard_scale));
+                            let forward =
+                                (target_pose.position - head_pose.position).normalize_or_zero();
+                            let delta_fwd = (aim_pose.position - anchor_pos).dot(forward);
+                            let scale = (1.0 + delta_fwd * 3.0).clamp(0.30, 3.2);
+                            self.prefs.keyboard_scale = (base_scale * scale).clamp(0.75, 1.3);
+                        } else {
+                            if grab.trigger_scale_anchor.take().is_some() {
+                                let hit_pt = ray.origin + ray.dir * grab.distance;
+                                grab.offset_in_world = target_pose.position - hit_pt;
+                            }
+                            let new_pos =
+                                ray.origin + ray.dir * grab.distance + grab.offset_in_world;
+                            let base_ori =
+                                face_viewer(new_pos, head_pose, self.prefs.orientation_mode);
+                            *target_pose = Pose {
+                                orientation: (base_ori
+                                    * Quat::from_rotation_x(self.keyboard_tilt_rad))
+                                .normalize(),
+                                position: new_pos,
+                            };
+                        }
+
+                        // Mode B: Two-Handed Both-Grips spread/pinch resize
+                        if other_hand.grab_held
+                            && let Some(other_aim) = other_hand.aim_pose
+                        {
+                            let dist = aim_pose.position.distance(other_aim.position).max(0.08);
+                            if let Some(base_dist) = grab.two_hand_base_dist {
+                                let scale = (dist / base_dist).clamp(0.35, 3.0);
+                                self.prefs.keyboard_scale =
+                                    (grab.two_hand_base_width * scale).clamp(0.75, 1.3);
+                            } else {
+                                grab.two_hand_base_dist = Some(dist);
+                                grab.two_hand_base_width = self.prefs.keyboard_scale;
+                            }
+                        } else {
+                            grab.two_hand_base_dist = None;
+                        }
+
+                        // Stick X adjusts tilt pitch while grabbing (-45° desk-like .. +15° forward)
+                        if hand.stick.x.abs() > 0.25 {
+                            self.keyboard_tilt_rad =
+                                (self.keyboard_tilt_rad - hand.stick.x * 0.025).clamp(-0.785, 0.26);
+                            let base_ori = face_viewer(
+                                target_pose.position,
+                                head_pose,
+                                self.prefs.orientation_mode,
+                            );
+                            target_pose.orientation = (base_ori
+                                * Quat::from_rotation_x(self.keyboard_tilt_rad))
+                            .normalize();
+                        }
                     }
                     GrabTarget::SourcePicker => {
                         let new_pos = ray.origin + ray.dir * grab.distance + grab.offset_in_world;
                         self.picker_pose = Pose {
-                            orientation: face_viewer_horizon_level(new_pos, head_pose.position),
+                            orientation: face_viewer(new_pos, head_pose, self.prefs.orientation_mode),
                             position: new_pos,
                         };
                     }
                     GrabTarget::Metrics => {
                         let new_pos = ray.origin + ray.dir * grab.distance + grab.offset_in_world;
                         self.metrics_pose = Pose {
-                            orientation: face_viewer_horizon_level(new_pos, head_pose.position),
+                            orientation: face_viewer(new_pos, head_pose, self.prefs.orientation_mode),
                             position: new_pos,
                         };
                     }
                     GrabTarget::GlobalSettings => {
                         let new_pos = ray.origin + ray.dir * grab.distance + grab.offset_in_world;
                         self.global_settings_pose = Pose {
-                            orientation: face_viewer_horizon_level(new_pos, head_pose.position),
+                            orientation: face_viewer(new_pos, head_pose, self.prefs.orientation_mode),
                             position: new_pos,
                         };
                     }
                 }
             } else {
-                let ended_watch_grab = matches!(grab.target, GrabTarget::WristWatch);
+                let should_sync_prefs = matches!(
+                    grab.target,
+                    GrabTarget::WristWatch | GrabTarget::Keyboard | GrabTarget::Numpad
+                );
                 self.grab = None;
-                if ended_watch_grab {
+                if should_sync_prefs {
                     self.sync_prefs_to_host();
                 }
             }
@@ -1449,35 +1507,35 @@ impl OverlayManager {
                     if hand.grab_held && self.grab.is_none() {
                         let new_grab = match kind {
                             UiSurfaceKind::WristWatch if !self.prefs.wrist_pos_locked => {
-                                wrist_pose.map(|wp| {
-                                    (GrabTarget::WristWatch, wp.position, watch_size.x)
-                                })
+                                wrist_pose.map(|wp| (GrabTarget::WristWatch, wp, watch_size.x))
                             }
                             UiSurfaceKind::Keyboard if !self.keyboard_move_locked => {
-                                Some((GrabTarget::Keyboard, self.keyboard_pose.position, kb_size.x))
+                                Some((GrabTarget::Keyboard, self.keyboard_pose, kb_size.x))
                             }
                             UiSurfaceKind::Numpad if !self.numpad_move_locked => {
-                                Some((GrabTarget::Numpad, self.numpad_pose.position, np_size.x))
+                                Some((GrabTarget::Numpad, self.numpad_pose, np_size.x))
                             }
                             UiSurfaceKind::SourcePicker
                                 if self.picker_mode == Some(PickerMode::AddNewPanel) =>
                             {
-                                Some((GrabTarget::SourcePicker, self.picker_pose.position, PICKER_SIZE_M.x))
+                                Some((GrabTarget::SourcePicker, self.picker_pose, PICKER_SIZE_M.x))
                             }
                             UiSurfaceKind::Metrics => {
-                                Some((GrabTarget::Metrics, self.metrics_pose.position, METRICS_SIZE_M.x))
+                                Some((GrabTarget::Metrics, self.metrics_pose, METRICS_SIZE_M.x))
                             }
-                            UiSurfaceKind::GlobalSettings => {
-                                Some((GrabTarget::GlobalSettings, self.global_settings_pose.position, GLOBAL_SETTINGS_SIZE_M.x))
-                            }
+                            UiSurfaceKind::GlobalSettings => Some((
+                                GrabTarget::GlobalSettings,
+                                self.global_settings_pose,
+                                GLOBAL_SETTINGS_SIZE_M.x,
+                            )),
                             _ => None,
                         };
-                        if let Some((target, pos, base_w)) = new_grab {
+                        if let Some((target, pose, base_w)) = new_grab {
                             self.grab = Some(GrabState {
                                 target,
                                 hand: side,
                                 distance: hit.distance,
-                                offset_in_world: pos - hit.world_point,
+                                offset_in_world: pose.position - hit.world_point,
                                 trigger_scale_anchor: None,
                                 two_hand_base_dist: None,
                                 two_hand_base_width: base_w,
@@ -1485,14 +1543,18 @@ impl OverlayManager {
                         }
                     }
 
-                    let btn_idx = self.handle_ui_interaction(
-                        kind,
-                        hit.uv,
-                        primary_just_pressed,
-                        primary_now,
-                        head_pose,
-                    );
-                    self.hovered_ui[hand_idx] = Some((kind, btn_idx));
+                    if self.grab.as_ref().is_none_or(|g| g.hand != side) {
+                        let btn_idx = self.handle_ui_interaction(
+                            kind,
+                            hit.uv,
+                            primary_just_pressed,
+                            primary_now,
+                            head_pose,
+                        );
+                        self.hovered_ui[hand_idx] = Some((kind, btn_idx));
+                    } else {
+                        self.hovered_ui[hand_idx] = Some((kind, None));
+                    }
                 }
                 Some(RayTarget::Panel(overlay_id, world_pose, hit)) => {
                     captured[hand_idx] = true;
@@ -1939,7 +2001,7 @@ impl OverlayManager {
                     self.settings_panel = None;
                     self.picker_mode = Some(PickerMode::SwitchPanelSource(id));
                     self.picker_page = 0;
-                    self.picker_pose = spawn_pose_in_front_of_head(head_pose, 0.95);
+                    self.picker_pose = spawn_pose_in_front_of_head(head_pose, 0.95, self.prefs.orientation_mode);
                     self.pending_packets
                         .push(OverlayClientPacket::RequestSources);
                 }
@@ -2010,7 +2072,11 @@ impl OverlayManager {
                 {
                     panel.anchor = anchor;
                     panel.local_pose = match anchor {
-                        OverlayAnchor::World => spawn_pose_in_front_of_head(head_pose, 1.35),
+                        OverlayAnchor::World => spawn_pose_in_front_of_head(
+                            head_pose,
+                            1.35,
+                            self.prefs.orientation_mode,
+                        ),
                         OverlayAnchor::Head => Pose {
                             orientation: Quat::IDENTITY,
                             position: Vec3::new(0.0, -0.05, -1.1),
@@ -2068,7 +2134,7 @@ impl OverlayManager {
                     self.settings_panel = None;
                     self.picker_mode = Some(PickerMode::AddNewPanel);
                     self.picker_page = 0;
-                    self.picker_pose = spawn_pose_in_front_of_head(head_pose, 0.95);
+                    self.picker_pose = spawn_pose_in_front_of_head(head_pose, 0.95, self.prefs.orientation_mode);
                     self.pending_packets
                         .push(OverlayClientPacket::RequestSources);
                 }
@@ -2083,18 +2149,20 @@ impl OverlayManager {
             WristMenuAction::ToggleMetrics => {
                 self.metrics_open = !self.metrics_open;
                 if self.metrics_open {
-                    let mut p = spawn_pose_in_front_of_head(head_pose, 0.92);
+                    let mut p =
+                        spawn_pose_in_front_of_head(head_pose, 0.92, self.prefs.orientation_mode);
                     p.position += p.orientation * Vec3::new(-0.22, 0.08, 0.0);
-                    p.orientation = face_viewer_horizon_level(p.position, head_pose.position);
+                    p.orientation = face_viewer(p.position, head_pose, self.prefs.orientation_mode);
                     self.metrics_pose = p;
                 }
             }
             WristMenuAction::ToggleGlobalSettings => {
                 self.global_settings_open = !self.global_settings_open;
                 if self.global_settings_open {
-                    let mut p = spawn_pose_in_front_of_head(head_pose, 0.92);
+                    let mut p =
+                        spawn_pose_in_front_of_head(head_pose, 0.92, self.prefs.orientation_mode);
                     p.position += p.orientation * Vec3::new(0.22, 0.04, 0.0);
-                    p.orientation = face_viewer_horizon_level(p.position, head_pose.position);
+                    p.orientation = face_viewer(p.position, head_pose, self.prefs.orientation_mode);
                     self.global_settings_pose = p;
                 }
             }
@@ -2149,6 +2217,7 @@ impl OverlayManager {
             GlobalSettingsAction::SetRightClickMode(m) => self.prefs.right_click_mode = m,
             GlobalSettingsAction::SetReducedMotion(r) => self.prefs.reduced_motion = r,
             GlobalSettingsAction::SetGlanceSensitivity(s) => self.prefs.glance_sensitivity = s,
+            GlobalSettingsAction::SetOrientationMode(m) => self.prefs.orientation_mode = m,
             GlobalSettingsAction::SetDefaultCurved(c) => self.prefs.default_curved = c,
             GlobalSettingsAction::SetMaxFps(fps) => {
                 self.prefs.max_fps = fps;
@@ -2223,11 +2292,15 @@ impl OverlayManager {
                         if self.panels.len() < MAX_PANELS {
                             let id = OverlayId(self.next_overlay_id);
                             self.next_overlay_id += 1;
-                            let mut pose = spawn_pose_in_front_of_head(head_pose, 1.35);
+                            let mut pose = spawn_pose_in_front_of_head(
+                                head_pose,
+                                1.35,
+                                self.prefs.orientation_mode,
+                            );
                             let offset = (self.panels.len() as f32) * 0.16;
                             pose.position += pose.orientation * Vec3::new(offset, 0.0, 0.0);
                             pose.orientation =
-                                face_viewer_horizon_level(pose.position, head_pose.position);
+                                face_viewer(pose.position, head_pose, self.prefs.orientation_mode);
                             self.panels.push(OverlayPanelConfig {
                                 id,
                                 source_id,
@@ -2390,10 +2463,14 @@ impl OverlayManager {
                     position: self.keyboard_pose.position + right_offset,
                 };
             } else {
-                let mut base = spawn_pose_in_front_of_head(head_pose, 0.78);
+                let mut base =
+                    spawn_pose_in_front_of_head(head_pose, 0.78, self.prefs.orientation_mode);
                 base.position += base.orientation * Vec3::new(0.28, -0.22, 0.0);
-                base.orientation = (face_viewer_horizon_level(base.position, head_pose.position)
-                    * Quat::from_rotation_x(-0.28))
+                base.orientation = (face_viewer(
+                    base.position,
+                    head_pose,
+                    self.prefs.orientation_mode,
+                ) * Quat::from_rotation_x(self.keyboard_tilt_rad))
                 .normalize();
                 self.numpad_pose = base;
             }
@@ -2403,11 +2480,13 @@ impl OverlayManager {
     fn toggle_keyboard(&mut self, head_pose: Pose) {
         self.keyboard_open = !self.keyboard_open;
         if self.keyboard_open {
-            let mut base = spawn_pose_in_front_of_head(head_pose, 0.80);
-            base.position.y -= 0.24;
-            base.orientation = (face_viewer_horizon_level(base.position, head_pose.position)
-                * Quat::from_rotation_x(-0.28))
-            .normalize();
+            let mut base =
+                spawn_pose_in_front_of_head(head_pose, 0.80, self.prefs.orientation_mode);
+            base.position += base.orientation * Vec3::new(0.0, -0.22, 0.0);
+            base.orientation =
+                (face_viewer(base.position, head_pose, self.prefs.orientation_mode)
+                    * Quat::from_rotation_x(self.keyboard_tilt_rad))
+                .normalize();
             self.keyboard_pose = base;
         }
     }
@@ -2912,6 +2991,7 @@ impl OverlayManager {
                 self.prefs.glance_sensitivity as u64,
                 (self.prefs.wrist_scale * 100.0) as u64,
                 self.prefs.wrist_pos_locked as u64,
+                self.prefs.orientation_mode as u64,
                 self.prefs.default_curved as u64,
                 (self.prefs.default_width_m * 100.0) as u64,
                 self.prefs.max_fps as u64,
@@ -3418,5 +3498,101 @@ mod tests {
         );
         let jis_ref = render_keyboard(KeyboardMode::Compact, &jis_btns, [None, Some(enter_idx)]);
         assert_eq!(jis_cache.working_pixels, jis_ref);
+    }
+
+    #[test]
+    fn keyboard_grab_matches_panel_controls_move_scale_and_stick_tilt() {
+        let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
+        let head = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(0.0, 1.6, 0.0),
+        };
+        mgr.toggle_keyboard(head);
+        assert!(mgr.keyboard_open);
+
+        let initial_scale = mgr.prefs.keyboard_scale;
+        let to_kb = (mgr.keyboard_pose.position - head.position).normalize();
+        let aim_start = Pose {
+            orientation: Quat::from_rotation_arc(Vec3::NEG_Z, to_kb),
+            position: head.position,
+        };
+
+        let t0 = Instant::now();
+        // 1. Grab keyboard with right hand
+        mgr.update_interaction(
+            t0,
+            head,
+            [
+                HandOverlayInput::default(),
+                HandOverlayInput {
+                    aim_pose: Some(aim_start),
+                    grab_held: true,
+                    ..Default::default()
+                },
+            ],
+            vec![],
+            |_| None,
+        );
+
+        // 2. Grip + Trigger forward enlarges keyboard_scale without firing any key press
+        let (_, pkts1) = mgr.update_interaction(
+            t0 + Duration::from_millis(30),
+            head,
+            [
+                HandOverlayInput::default(),
+                HandOverlayInput {
+                    aim_pose: Some(aim_start),
+                    grab_held: true,
+                    primary_click: true,
+                    ..Default::default()
+                },
+            ],
+            vec![],
+            |_| None,
+        );
+        assert!(
+            !pkts1
+                .iter()
+                .any(|p| matches!(p, OverlayClientPacket::Key(_))),
+            "Grip+Trigger scaling must not trigger keyboard keys"
+        );
+        let forward_aim = Pose {
+            orientation: aim_start.orientation,
+            position: aim_start.position + to_kb * 0.12,
+        };
+        mgr.update_interaction(
+            t0 + Duration::from_millis(60),
+            head,
+            [
+                HandOverlayInput::default(),
+                HandOverlayInput {
+                    aim_pose: Some(forward_aim),
+                    grab_held: true,
+                    primary_click: true,
+                    ..Default::default()
+                },
+            ],
+            vec![],
+            |_| None,
+        );
+        assert!(mgr.prefs.keyboard_scale > initial_scale + 0.1);
+
+        // 3. Stick X adjusts keyboard tilt pitch smoothly
+        mgr.update_interaction(
+            t0 + Duration::from_millis(90),
+            head,
+            [
+                HandOverlayInput::default(),
+                HandOverlayInput {
+                    aim_pose: Some(aim_start),
+                    grab_held: true,
+                    stick: Vec2::new(1.0, 0.0),
+                    ..Default::default()
+                },
+            ],
+            vec![],
+            |_| None,
+        );
+        assert!(mgr.keyboard_tilt_rad < -0.01);
     }
 }

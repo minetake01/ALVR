@@ -1,8 +1,8 @@
 use alvr_common::{
     Pose,
-    glam::{Quat, UVec2, Vec2, Vec3},
+    glam::{Mat3, Quat, UVec2, Vec2, Vec3},
 };
-use alvr_overlay_protocol::{OverlayAnchor, OverlayShape};
+use alvr_overlay_protocol::{OrientationMode, OverlayAnchor, OverlayShape};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Ray {
@@ -187,34 +187,127 @@ pub fn intersect_ray_panel(
     }
 }
 
-/// Computes a comfortable initial world pose directly in front of the user's head, level to horizon.
-pub fn spawn_pose_in_front_of_head(head_pose: Pose, distance_meters: f32) -> Pose {
-    let forward = head_pose.orientation * Vec3::NEG_Z;
-    let mut flat_forward = Vec3::new(forward.x, 0.0, forward.z);
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Returns `0.0` for horizon-leveled orientation and `1.0` for full head-aligned orientation.
+fn head_alignment_factor(head_pose: Pose, mode: OrientationMode) -> f32 {
+    match mode {
+        OrientationMode::Horizon => 0.0,
+        OrientationMode::HeadAligned => 1.0,
+        OrientationMode::Auto => {
+            let head_up = (head_pose.orientation * Vec3::Y).normalize_or_zero();
+            // `head_up.y` equals `cos(pitch) * cos(roll)`:
+            //   >= 0.92 (~23 deg tilt) -> 0.0 (horizon-leveled)
+            //   <= 0.80 (~37 deg tilt) -> 1.0 (full head-aligned, e.g. lying down or reclined)
+            1.0 - smoothstep(0.80, 0.92, head_up.y)
+        }
+    }
+}
+
+/// Constructs a right-handed orientation whose `+Z` axis aligns with `z_axis` and whose `+Y` axis
+/// aligns as closely as possible with `ref_up`.
+fn orientation_from_z_and_up(z_axis: Vec3, ref_up: Vec3, fallback_up: Vec3) -> Quat {
+    let z = z_axis.normalize_or_zero();
+    if z.length_squared() < 1e-6 {
+        return Quat::IDENTITY;
+    }
+    let mut x = ref_up.cross(z);
+    if x.length_squared() < 1e-6 {
+        x = fallback_up.cross(z);
+        if x.length_squared() < 1e-6 {
+            x = Vec3::X.cross(z);
+            if x.length_squared() < 1e-6 {
+                x = Vec3::Z.cross(z);
+            }
+        }
+    }
+    let x = x.normalize();
+    let y = z.cross(x).normalize();
+    Quat::from_mat3(&Mat3::from_cols(x, y, z)).normalize()
+}
+
+/// Computes a comfortable initial world pose in front of the user's head according to `mode`.
+pub fn spawn_pose_in_front_of_head(
+    head_pose: Pose,
+    distance_meters: f32,
+    mode: OrientationMode,
+) -> Pose {
+    let head_ori = head_pose.orientation.normalize();
+    let head_forward = (head_ori * Vec3::NEG_Z).normalize_or_zero();
+    let head_up = (head_ori * Vec3::Y).normalize_or_zero();
+    let align = head_alignment_factor(head_pose, mode);
+
+    if align >= 1.0 {
+        return Pose {
+            orientation: head_ori,
+            position: head_pose.position + head_forward * distance_meters - head_up * 0.05,
+        };
+    }
+
+    let mut flat_forward = Vec3::new(head_forward.x, 0.0, head_forward.z);
+    if flat_forward.length_squared() < 1e-4 {
+        flat_forward = Vec3::new(-head_up.x, 0.0, -head_up.z);
+    }
     if flat_forward.length_squared() < 1e-4 {
         flat_forward = Vec3::NEG_Z;
     } else {
         flat_forward = flat_forward.normalize();
     }
-    // Screen front face is +Z, so orient +Z back toward the viewer (-flat_forward).
-    let yaw = (-flat_forward.x).atan2(-flat_forward.z);
+    let horizon_ori = orientation_from_z_and_up(-flat_forward, Vec3::Y, head_up);
+
+    if align <= 0.0 {
+        return Pose {
+            orientation: horizon_ori,
+            position: head_pose.position
+                + flat_forward * distance_meters
+                + Vec3::new(0.0, -0.05, 0.0),
+        };
+    }
+
+    let dir = flat_forward.lerp(head_forward, align).normalize_or_zero();
+    let up = Vec3::Y.lerp(head_up, align).normalize_or_zero();
     Pose {
-        orientation: Quat::from_rotation_y(yaw),
-        position: head_pose.position + flat_forward * distance_meters + Vec3::new(0.0, -0.05, 0.0),
+        orientation: horizon_ori.slerp(head_ori, align).normalize(),
+        position: head_pose.position + dir * distance_meters - up * 0.05,
     }
 }
 
-/// Computes a horizon-leveled (roll-free) orientation facing `viewer_pos` from `panel_pos`,
-/// giving smooth window placement without accidental sideways tilt.
-pub fn face_viewer_horizon_level(panel_pos: Vec3, viewer_pos: Vec3) -> Quat {
-    let to_viewer = viewer_pos - panel_pos;
-    let horiz_len = to_viewer.x.hypot(to_viewer.z);
-    if horiz_len < 1e-4 {
-        return Quat::IDENTITY;
+/// Computes an orientation facing `head_pose` from `panel_pos` without arbitrary pitch limits,
+/// using either world up or head up according to `mode`.
+pub fn face_viewer(panel_pos: Vec3, head_pose: Pose, mode: OrientationMode) -> Quat {
+    let to_viewer = head_pose.position - panel_pos;
+    if to_viewer.length_squared() < 1e-6 {
+        return head_pose.orientation.normalize();
     }
-    let yaw = to_viewer.x.atan2(to_viewer.z);
-    let pitch = (-to_viewer.y).atan2(horiz_len).clamp(-0.65, 0.65);
-    (Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch)).normalize()
+    let z_axis = to_viewer.normalize();
+    let head_ori = head_pose.orientation.normalize();
+    let head_up = (head_ori * Vec3::Y).normalize_or_zero();
+    let head_forward = (head_ori * Vec3::NEG_Z).normalize_or_zero();
+
+    let align = head_alignment_factor(head_pose, mode);
+    let up_blend = match mode {
+        OrientationMode::Horizon => smoothstep(0.92, 0.99, z_axis.y.abs()),
+        OrientationMode::Auto => align.max(smoothstep(0.75, 0.92, z_axis.y.abs())),
+        OrientationMode::HeadAligned => 1.0,
+    };
+
+    let ref_up = if up_blend <= 0.0 {
+        Vec3::Y
+    } else if up_blend >= 1.0 {
+        head_up
+    } else {
+        let blended = Vec3::Y.lerp(head_up, up_blend);
+        if blended.length_squared() < 1e-5 {
+            head_up
+        } else {
+            blended.normalize()
+        }
+    };
+
+    orientation_from_z_and_up(z_axis, ref_up, head_forward)
 }
 
 /// Computes pose + length for a thin billboarded `XrCompositionLayerQuad` laser beam stretching
@@ -314,5 +407,68 @@ mod tests {
         let right_hit = intersect_ray_cylinder(right_ray, panel, size, radius).unwrap();
         assert!(right_hit.uv.x > 0.7 && right_hit.uv.x < 1.0);
         assert!((right_hit.uv.y - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn orientation_auto_stays_level_upright_and_follows_head_when_lying_down() {
+        let head_pos = Vec3::new(0.0, 1.6, 0.0);
+
+        // 1. Slight 12 deg roll while upright -> Auto stays horizon-leveled
+        let upright_tilted = Pose {
+            orientation: Quat::from_rotation_z(12f32.to_radians()),
+            position: head_pos,
+        };
+        let spawned_upright =
+            spawn_pose_in_front_of_head(upright_tilted, 1.35, OrientationMode::Auto);
+        let up_upright = spawned_upright.orientation * Vec3::Y;
+        assert!(
+            (up_upright - Vec3::Y).length() < 1e-4,
+            "Auto should remain horizon-leveled for small upright head tilt, got {up_upright:?}"
+        );
+
+        // HeadAligned follows even the small 12 deg roll
+        let spawned_head =
+            spawn_pose_in_front_of_head(upright_tilted, 1.35, OrientationMode::HeadAligned);
+        let expected_up = upright_tilted.orientation * Vec3::Y;
+        assert!((spawned_head.orientation * Vec3::Y - expected_up).length() < 1e-4);
+
+        // 2. Lying on right side (90 deg roll) -> Auto rolls panel to match eyes, Horizon stays vertical
+        let lying_side = Pose {
+            orientation: Quat::from_rotation_z(-90f32.to_radians()),
+            position: Vec3::new(0.0, 0.5, 0.0),
+        };
+        let side_auto = spawn_pose_in_front_of_head(lying_side, 1.35, OrientationMode::Auto);
+        let side_head_up = lying_side.orientation * Vec3::Y;
+        assert!((side_auto.orientation * Vec3::Y - side_head_up).length() < 1e-4);
+        assert!((side_auto.orientation * Vec3::Z - Vec3::Z).length() < 1e-4);
+
+        let side_horizon = spawn_pose_in_front_of_head(lying_side, 1.35, OrientationMode::Horizon);
+        assert!((side_horizon.orientation * Vec3::Y - Vec3::Y).length() < 1e-4);
+
+        // 3. Lying on back looking straight up at ceiling (+90 deg pitch) -> spawns overhead facing down
+        let lying_back = Pose {
+            orientation: Quat::from_rotation_x(90f32.to_radians()),
+            position: Vec3::new(0.0, 0.5, 0.0),
+        };
+        let ceiling_auto = spawn_pose_in_front_of_head(lying_back, 1.35, OrientationMode::Auto);
+        assert!(
+            ceiling_auto.position.y > lying_back.position.y + 1.2,
+            "expected ceiling panel above head, got {:?}",
+            ceiling_auto.position
+        );
+        let panel_front = ceiling_auto.orientation * Vec3::Z;
+        assert!(
+            panel_front.dot(Vec3::NEG_Y) > 0.99,
+            "ceiling panel +Z should face straight down at user, got {panel_front:?}"
+        );
+
+        // face_viewer also faces straight down without a pitch clamp
+        let faced = face_viewer(
+            lying_back.position + Vec3::new(0.0, 1.35, 0.0),
+            lying_back,
+            OrientationMode::Auto,
+        );
+        assert!((faced * Vec3::Z).dot(Vec3::NEG_Y) > 0.99);
+        assert!((faced * Vec3::Y).dot(lying_back.orientation * Vec3::Y) > 0.99);
     }
 }

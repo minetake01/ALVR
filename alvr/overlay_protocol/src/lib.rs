@@ -223,6 +223,19 @@ pub enum GlanceSensitivity {
     Wide,
 }
 
+/// Controls how world-anchored overlays and floating UI orient relative to the horizon vs. head.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OrientationMode {
+    /// Horizon-leveled when upright; smoothly follows head pitch and roll when lying down
+    /// (looking steeply up/down or tilting head sideways).
+    #[default]
+    Auto,
+    /// Always leveled to world horizon (vertical up, no roll).
+    Horizon,
+    /// Always follows full 3D head orientation (gaze direction and roll).
+    HeadAligned,
+}
+
 impl GlanceSensitivity {
     /// Cosine of the half-angle gaze cone required to reveal the wrist watch.
     pub fn enter_dot_threshold(self) -> f32 {
@@ -400,6 +413,7 @@ pub struct OverlayHostConfig {
     pub wrist_offset: [f32; 3],
     /// Prevents accidentally grabbing and moving the wrist watch once positioned.
     pub wrist_pos_locked: bool,
+    pub orientation_mode: OrientationMode,
     pub default_curved: bool,
     pub default_width_m: f32,
     pub max_fps: u32,
@@ -449,6 +463,7 @@ impl OverlayHostConfig {
             wrist_scale: 1.0,
             wrist_offset: DEFAULT_WRIST_OFFSET,
             wrist_pos_locked: false,
+            orientation_mode: OrientationMode::Auto,
             default_curved: supports_cylinder,
             default_width_m: 1.35,
             max_fps: default_max_fps.clamp(30, 60),
