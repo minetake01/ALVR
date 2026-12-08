@@ -82,7 +82,6 @@ impl FakeServer {
     pub fn system_status(&self) -> HostSystemStatus {
         HostSystemStatus {
             pc_battery_percent: Some(76),
-            pc_plugged_in: Some(true),
             audio: self.volume,
             local_time_hhmm: "12:34".into(),
         }
@@ -94,7 +93,6 @@ impl FakeServer {
             server_fps: 72.0,
             total_latency_ms: 42.5,
             game_latency_ms: 11.0,
-            server_compositor_ms: 2.1,
             encode_latency_ms: 4.3,
             network_latency_ms: 6.8,
             decode_latency_ms: 8.2,

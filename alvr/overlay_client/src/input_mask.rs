@@ -25,10 +25,6 @@ impl InputMaskState {
         Self::default()
     }
 
-    pub fn is_captured(&self, hand: HandSide) -> bool {
-        self.captured[hand as usize]
-    }
-
     /// Filters outgoing button deltas for SteamVR and returns `(filtered_buttons, capture_changed)`.
     pub fn filter_buttons(
         &mut self,

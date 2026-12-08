@@ -249,7 +249,6 @@ impl StatisticsManager {
                         server_fps,
                         total_latency_ms: client_stats.total_pipeline_latency.as_secs_f32() * 1000.,
                         game_latency_ms: game_time_latency.as_secs_f32() * 1000.,
-                        server_compositor_ms: server_compositor_latency.as_secs_f32() * 1000.,
                         encode_latency_ms: encoder_latency.as_secs_f32() * 1000.,
                         network_latency_ms: network_latency.as_secs_f32() * 1000.,
                         decode_latency_ms: client_stats.video_decode.as_secs_f32() * 1000.,

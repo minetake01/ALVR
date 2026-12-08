@@ -16,7 +16,6 @@ impl Rgba {
     pub const BTN_DANGER_HOVER: Self = Self(138, 48, 58, 248);
     pub const DANGER_BORDER: Self = Self(238, 96, 108, 255);
     pub const ACCENT: Self = Self(114, 174, 255, 255);
-    pub const ACCENT_DIM: Self = Self(76, 124, 196, 220);
     pub const HOVER_RIM: Self = Self(236, 240, 248, 215);
     pub const SLIDER_TRACK: Self = Self(14, 16, 20, 255);
     pub const TEXT_PRIMARY: Self = Self(244, 247, 252, 255);
@@ -875,10 +874,6 @@ impl UiCanvas {
                 ]);
             }
         }
-    }
-
-    pub fn measure_text_width(&self, text: &str, size_px: f32) -> f32 {
-        self.measure_text_width_weighted(text, size_px, FontWeight::Medium)
     }
 
     pub fn measure_text_width_weighted(&self, text: &str, size_px: f32, weight: FontWeight) -> f32 {

@@ -85,7 +85,7 @@ pub const SETTINGS_TEX_H: u32 = 380;
 pub const WRIST_TEX_W: u32 = 420;
 pub const WRIST_TEX_H: u32 = 152;
 pub const WRIST_MENU_TEX_W: u32 = 520;
-pub const WRIST_MENU_TEX_H: u32 = 276;
+pub const WRIST_MENU_TEX_H: u32 = 200;
 pub const PICKER_TEX_W: u32 = 600;
 pub const PICKER_TEX_H: u32 = 440;
 pub const KEYBOARD_COMPACT_TEX_W: u32 = 1080;
@@ -296,7 +296,6 @@ pub enum LayoutSlotFeedback {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WristMenuAction {
-    AddPanel,
     RecenterWorldPanels,
     ToggleMetrics,
     ToggleGlobalSettings,
@@ -304,7 +303,6 @@ pub enum WristMenuAction {
     CloseAllPanels,
     ToggleMute,
     DragVolume,
-    FocusPanel(OverlayId),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -828,18 +826,6 @@ pub fn render_panel_settings(
                 Rgba::TEXT_PRIMARY,
                 false,
             );
-        } else {
-            canvas.draw_text_in_rect(
-                &btn.label,
-                x + 6.0,
-                y,
-                bw - 12.0,
-                bh,
-                16.0,
-                FontWeight::Medium,
-                Rgba::TEXT_PRIMARY,
-                true,
-            );
         }
     }
 
@@ -967,22 +953,11 @@ pub fn build_wrist_menu_buttons(
     metrics_open: bool,
     global_settings_open: bool,
     layouts_open: bool,
-    panels: &[OverlayPanelConfig],
 ) -> Vec<UiButton<WristMenuAction>> {
-    let mut buttons = vec![
-        // Row 1: 6 crisp compact actions
+    vec![
+        // Row 1: 5 quick actions
         UiButton {
-            rect_uv: [0.03, 0.06, 0.178, 0.34],
-            extra_rect_uv: None,
-            label: "Add".into(),
-            value_text: None,
-            icon: Some(IconKind::Plus),
-            style: ButtonStyle::Normal,
-            slider_value: None,
-            action: WristMenuAction::AddPanel,
-        },
-        UiButton {
-            rect_uv: [0.188, 0.06, 0.336, 0.34],
+            rect_uv: [0.030, 0.08, 0.206, 0.48],
             extra_rect_uv: None,
             label: "Center".into(),
             value_text: None,
@@ -992,7 +967,7 @@ pub fn build_wrist_menu_buttons(
             action: WristMenuAction::RecenterWorldPanels,
         },
         UiButton {
-            rect_uv: [0.346, 0.06, 0.494, 0.34],
+            rect_uv: [0.221, 0.08, 0.397, 0.48],
             extra_rect_uv: None,
             label: "Stats".into(),
             value_text: None,
@@ -1006,7 +981,7 @@ pub fn build_wrist_menu_buttons(
             action: WristMenuAction::ToggleMetrics,
         },
         UiButton {
-            rect_uv: [0.504, 0.06, 0.652, 0.34],
+            rect_uv: [0.412, 0.08, 0.588, 0.48],
             extra_rect_uv: None,
             label: "Prefs".into(),
             value_text: None,
@@ -1020,7 +995,7 @@ pub fn build_wrist_menu_buttons(
             action: WristMenuAction::ToggleGlobalSettings,
         },
         UiButton {
-            rect_uv: [0.662, 0.06, 0.810, 0.34],
+            rect_uv: [0.603, 0.08, 0.779, 0.48],
             extra_rect_uv: None,
             label: "Layouts".into(),
             value_text: None,
@@ -1034,7 +1009,7 @@ pub fn build_wrist_menu_buttons(
             action: WristMenuAction::ToggleLayouts,
         },
         UiButton {
-            rect_uv: [0.820, 0.06, 0.970, 0.34],
+            rect_uv: [0.794, 0.08, 0.970, 0.48],
             extra_rect_uv: None,
             label: "Clear".into(),
             value_text: None,
@@ -1045,7 +1020,7 @@ pub fn build_wrist_menu_buttons(
         },
         // Row 2: Mute + precision volume slider
         UiButton::icon_btn(
-            [0.03, 0.40, 0.165, 0.66],
+            [0.030, 0.56, 0.165, 0.92],
             if muted {
                 IconKind::AudioMuted
             } else {
@@ -1059,7 +1034,7 @@ pub fn build_wrist_menu_buttons(
             WristMenuAction::ToggleMute,
         ),
         UiButton {
-            rect_uv: [0.182, 0.40, 0.970, 0.66],
+            rect_uv: [0.182, 0.56, 0.970, 0.92],
             extra_rect_uv: None,
             label: "Volume".into(),
             value_text: Some(if muted {
@@ -1072,35 +1047,10 @@ pub fn build_wrist_menu_buttons(
             slider_value: Some(if muted { 0.0 } else { master_volume }),
             action: WristMenuAction::DragVolume,
         },
-    ];
-
-    // Row 3: Active panel switcher chips (up to 4)
-    let count = panels.len().min(4);
-    if count > 0 {
-        let right = 0.74;
-        let gap = 0.015;
-        let usable = (right - 0.03) - gap * (count as f32 - 1.0);
-        let cw = usable / count as f32;
-        for (i, p) in panels.iter().take(4).enumerate() {
-            let x0 = 0.03 + i as f32 * (cw + gap);
-            buttons.push(UiButton::simple(
-                [x0, 0.72, x0 + cw, 0.93],
-                format!("#{}", p.id.0),
-                if p.visible {
-                    ButtonStyle::Active
-                } else {
-                    ButtonStyle::Subtle
-                },
-                WristMenuAction::FocusPanel(p.id),
-            ));
-        }
-    }
-
-    buttons
+    ]
 }
 
 pub fn render_wrist_menu(
-    status: &HostSystemStatus,
     buttons: &[UiButton<WristMenuAction>],
     hovered_idx: [Option<usize>; 2],
 ) -> Vec<u8> {
@@ -1110,23 +1060,6 @@ pub fn render_wrist_menu(
 
     canvas.fill_rounded_rect(3.0, 3.0, w - 6.0, h - 6.0, 20.0, Rgba::PANEL_BG);
     canvas.stroke_rounded_rect(3.0, 3.0, w - 6.0, h - 6.0, 20.0, 1.3, Rgba::PANEL_BORDER);
-
-    // PC battery pill on bottom-right
-    let pc_label = status
-        .pc_battery_percent
-        .map_or_else(|| "PC AC".into(), |p| format!("PC {p}%"));
-    canvas.fill_rounded_rect(0.75 * w, 0.72 * h, 0.215 * w, 0.21 * h, 10.0, Rgba::CARD_BG);
-    canvas.draw_text_in_rect(
-        &pc_label,
-        0.75 * w + 4.0,
-        0.72 * h,
-        0.215 * w - 8.0,
-        0.21 * h,
-        15.0,
-        FontWeight::Medium,
-        Rgba::TEXT_MUTED,
-        true,
-    );
 
     for (idx, btn) in buttons.iter().enumerate() {
         let x = btn.rect_uv[0] * w;
@@ -1180,18 +1113,6 @@ pub fn render_wrist_menu(
                     true,
                 );
             }
-        } else {
-            canvas.draw_text_in_rect(
-                &btn.label,
-                x + 4.0,
-                y,
-                bw - 8.0,
-                bh,
-                15.5,
-                if btn.style == ButtonStyle::Active { FontWeight::SemiBold } else { FontWeight::Medium },
-                Rgba::TEXT_PRIMARY,
-                true,
-            );
         }
     }
 
@@ -1993,18 +1914,6 @@ pub fn draw_keyboard_button(
         let stem_h = (by + bbh) - y;
         if let Some(icon) = btn.icon {
             canvas.draw_icon(icon, bx + bbw * 0.5, y + stem_h * 0.5, 22.0, fg);
-        } else {
-            canvas.draw_text_in_rect(
-                &btn.label,
-                bx + 2.0,
-                y,
-                (bbw - 4.0).max(8.0),
-                stem_h,
-                15.0,
-                FontWeight::Medium,
-                fg,
-                true,
-            );
         }
         return;
     }
@@ -2823,18 +2732,24 @@ pub fn build_global_settings_buttons(
                     action: GlobalSettingsAction::DragSlider(GlobalSliderKind::KeyboardScale),
                 },
                 UiButton::simple(
-                    [0.525, 0.61, 0.738, 0.74],
+                    if prefs.keyboard_mode == KeyboardMode::FullSize {
+                        [0.525, 0.61, 0.965, 0.74]
+                    } else {
+                        [0.525, 0.61, 0.738, 0.74]
+                    },
                     "Keyboard",
                     ButtonStyle::Normal,
                     GlobalSettingsAction::ToggleKeyboardNow,
                 ),
-                UiButton::simple(
+            ]);
+            if prefs.keyboard_mode != KeyboardMode::FullSize {
+                buttons.push(UiButton::simple(
                     [0.752, 0.61, 0.965, 0.74],
                     "Numpad",
                     ButtonStyle::Normal,
                     GlobalSettingsAction::ToggleNumpadNow,
-                ),
-            ]);
+                ));
+            }
         }
         SettingsTab::Alerts => {
             let n_frac = ((prefs.notification_scale - 0.75) / 0.55).clamp(0.0, 1.0);
@@ -3122,7 +3037,27 @@ pub fn render_global_settings(
             canvas.stroke_rounded_rect(x, y, bw, bh, 10.0, 1.5, b);
         }
         if let Some(icon) = btn.icon {
-            canvas.draw_icon(icon, x + bw * 0.5, y + bh * 0.5, 18.0, fg);
+            if btn.label.is_empty() {
+                canvas.draw_icon(icon, x + bw * 0.5, y + bh * 0.5, 18.0, fg);
+            } else {
+                canvas.draw_icon(icon, x + 22.0, y + bh * 0.5, 16.0, fg);
+                let weight = if btn.style == ButtonStyle::Active {
+                    FontWeight::SemiBold
+                } else {
+                    FontWeight::Medium
+                };
+                canvas.draw_text_in_rect(
+                    &btn.label,
+                    x + 36.0,
+                    y,
+                    (bw - 42.0).max(20.0),
+                    bh,
+                    14.0,
+                    weight,
+                    Rgba::TEXT_PRIMARY,
+                    false,
+                );
+            }
         } else {
             let fs = if btn.label.len() > 13 {
                 13.0
@@ -3180,7 +3115,6 @@ mod tests {
                 index: 0,
                 device_name: r"\\.\DISPLAY1".into(),
             },
-            visible: true,
             anchor: OverlayAnchor::World,
             local_pose: Pose::IDENTITY,
             width_meters: 1.4,
@@ -3209,7 +3143,7 @@ mod tests {
             assert_eq!(hit_test_buttons(&watch, center).map(|(idx, _)| idx), Some(i));
         }
 
-        let menu = build_wrist_menu_buttons(false, 0.72, false, false, false, &[panel.clone()]);
+        let menu = build_wrist_menu_buttons(false, 0.72, false, false, false);
         for (i, b) in menu.iter().enumerate() {
             let center = Vec2::new((b.rect_uv[0] + b.rect_uv[2]) * 0.5, (b.rect_uv[1] + b.rect_uv[3]) * 0.5);
             assert_eq!(hit_test_buttons(&menu, center).map(|(idx, _)| idx), Some(i));

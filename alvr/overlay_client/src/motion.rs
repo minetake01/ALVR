@@ -207,10 +207,6 @@ impl MotionChannel {
     pub fn is_visible(&self) -> bool {
         self.raw_progress > 0.005 || self.target_open
     }
-
-    pub fn is_open(&self) -> bool {
-        self.target_open
-    }
 }
 
 /// Applies origin-aware scale, subtle spatial travel, and opacity to a 3D Quad/Panel.

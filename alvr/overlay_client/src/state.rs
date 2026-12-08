@@ -62,7 +62,7 @@ const PINCH_RELEASE_THRESHOLD_M: f32 = 0.032;
 const TOOLBAR_SIZE_M: Vec2 = Vec2::new(0.33, 0.048);
 const SETTINGS_SIZE_M: Vec2 = Vec2::new(0.42, 0.242);
 const WRIST_SIZE_M: Vec2 = Vec2::new(0.112, 0.041);
-const WRIST_MENU_SIZE_M: Vec2 = Vec2::new(0.172, 0.092);
+const WRIST_MENU_SIZE_M: Vec2 = Vec2::new(0.172, 0.066);
 const PICKER_SIZE_M: Vec2 = Vec2::new(0.42, 0.31);
 const KEYBOARD_COMPACT_SIZE_M: Vec2 = Vec2::new(0.64, 0.255);
 const KEYBOARD_FULL_SIZE_M: Vec2 = Vec2::new(0.875, 0.255);
@@ -326,7 +326,6 @@ pub struct UiButtonInfo {
 pub struct LaserVisual {
     pub origin: Vec3,
     pub target: Vec3,
-    pub pressing: bool,
     /// Eased `0.0..=1.0` tactile press animation scalar (`110 ms` ease-out).
     pub press_t: f32,
 }
@@ -602,10 +601,6 @@ impl OverlayManager {
         self.visible
     }
 
-    pub fn atlas_layout(&self) -> Option<&AtlasLayout> {
-        self.atlas_layout.as_ref()
-    }
-
     pub fn set_hmd_battery(&mut self, percent: u8) {
         let clamped = percent.min(100);
         self.hmd_battery_percent = Some(clamped);
@@ -843,7 +838,7 @@ impl OverlayManager {
     }
 
     fn panel_want_shown(&self, panel: &OverlayPanelConfig) -> bool {
-        panel.visible && (self.visible || self.extras_for(panel.id).pinned)
+        self.visible || self.extras_for(panel.id).pinned
     }
 
     fn any_panel_wanted(&self) -> bool {
@@ -990,7 +985,6 @@ impl OverlayManager {
         self.panels.push(OverlayPanelConfig {
             id,
             source_id: primary.id,
-            visible: true,
             anchor: OverlayAnchor::World,
             local_pose: pose,
             width_meters: self.prefs.default_width_m,
@@ -1131,8 +1125,8 @@ impl OverlayManager {
         }
         let panel_id = self
             .focused_panel
-            .or_else(|| self.panels.iter().find(|p| p.visible).map(|p| p.id))?;
-        let panel = self.panels.iter().find(|p| p.id == panel_id && p.visible)?;
+            .or_else(|| self.panels.first().map(|p| p.id))?;
+        let panel = self.panels.iter().find(|p| p.id == panel_id)?;
         let world_pose = resolve_panel_world_pose(
             panel.anchor,
             panel.local_pose,
@@ -1677,7 +1671,6 @@ impl OverlayManager {
                     self.active_lasers[hand_idx] = Some(LaserVisual {
                         origin: raw_ray.origin,
                         target: hit.world_point,
-                        pressing: primary_now,
                         press_t,
                     });
 
@@ -1744,7 +1737,6 @@ impl OverlayManager {
                     self.active_lasers[hand_idx] = Some(LaserVisual {
                         origin: raw_ray.origin,
                         target: hit.world_point,
-                        pressing: primary_now,
                         press_t,
                     });
 
@@ -1940,7 +1932,7 @@ impl OverlayManager {
             UiSurfaceKind::Toolbar => {
                 let panel_id = self
                     .focused_panel
-                    .or_else(|| self.panels.iter().find(|p| p.visible).map(|p| p.id))?;
+                    .or_else(|| self.panels.first().map(|p| p.id))?;
                 let panel = self.panels.iter().find(|p| p.id == panel_id)?.clone();
                 let (title, tag) = self.source_labels_for(&panel.source_id);
                 let extras = self.extras_for(panel_id);
@@ -2009,7 +2001,6 @@ impl OverlayManager {
                     self.metrics_open,
                     prefs_active,
                     layouts_active,
-                    &self.panels,
                 );
                 let (idx, action) = hit_test_buttons(&buttons, uv)?;
                 match action {
@@ -2140,7 +2131,7 @@ impl OverlayManager {
             UiSurfaceKind::Toolbar => {
                 let Some(panel) = self
                     .focused_panel
-                    .or_else(|| self.panels.iter().find(|p| p.visible).map(|p| p.id))
+                    .or_else(|| self.panels.first().map(|p| p.id))
                     .and_then(|id| self.panels.iter().find(|p| p.id == id))
                 else {
                     return vec![];
@@ -2170,7 +2161,6 @@ impl OverlayManager {
                 self.metrics_open,
                 self.global_settings_open && self.global_settings_tab != SettingsTab::Layouts,
                 self.global_settings_open && self.global_settings_tab == SettingsTab::Layouts,
-                &self.panels,
             )),
             UiSurfaceKind::SourcePicker => {
                 collect(&build_picker_buttons(&self.available_sources, self.picker_page))
@@ -2339,9 +2329,6 @@ impl OverlayManager {
 
     fn execute_wrist_menu_action(&mut self, _now: Instant, action: WristMenuAction, head_pose: Pose) {
         match action {
-            WristMenuAction::AddPanel => {
-                self.add_primary_panel(head_pose);
-            }
             WristMenuAction::RecenterWorldPanels => {
                 if !self.visible {
                     self.toggle_visibility(head_pose);
@@ -2402,17 +2389,6 @@ impl OverlayManager {
                     });
             }
             WristMenuAction::DragVolume => {}
-            WristMenuAction::FocusPanel(id) => {
-                self.focused_panel = Some(id);
-                if let Some(p) = self.panels.iter_mut().find(|p| p.id == id) {
-                    p.visible = true;
-                }
-                if !self.visible {
-                    self.visible = true;
-                }
-                self.sync_active_tiles();
-                self.update_streaming_state();
-            }
         }
     }
 
@@ -3044,11 +3020,9 @@ impl OverlayManager {
             let sig = hash_values(&[
                 self.system_status.audio.muted as u64,
                 (self.system_status.audio.master_volume * 100.0) as u64,
-                self.system_status.pc_battery_percent.unwrap_or(255) as u64,
                 self.metrics_open as u64,
                 prefs_active as u64,
                 layouts_active as u64,
-                self.panels.len() as u64,
                 hover_sig(hovered),
             ]);
             let updated_rgba = if sig != self.last_wrist_menu_sig {
@@ -3059,9 +3033,8 @@ impl OverlayManager {
                     self.metrics_open,
                     prefs_active,
                     layouts_active,
-                    &self.panels,
                 );
-                Some(render_wrist_menu(&self.system_status, &buttons, hovered))
+                Some(render_wrist_menu(&buttons, hovered))
             } else {
                 None
             };

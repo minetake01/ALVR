@@ -49,17 +49,10 @@ fn init_master_volume_endpoint() -> Result<IAudioEndpointVolume> {
 impl SystemStatusBackend for Win32SystemStatusBackend {
     fn query_status(&mut self) -> HostSystemStatus {
         let mut power = SYSTEM_POWER_STATUS::default();
-        let (pc_battery_percent, pc_plugged_in) = if unsafe { GetSystemPowerStatus(&mut power) }.is_ok()
-        {
-            let pct = (power.BatteryLifePercent <= 100).then_some(power.BatteryLifePercent);
-            let plugged = match power.ACLineStatus {
-                0 => Some(false),
-                1 => Some(true),
-                _ => None,
-            };
-            (pct, plugged)
+        let pc_battery_percent = if unsafe { GetSystemPowerStatus(&mut power) }.is_ok() {
+            (power.BatteryLifePercent <= 100).then_some(power.BatteryLifePercent)
         } else {
-            (None, None)
+            None
         };
 
         let audio = if let Some(vol) = &self.endpoint_volume {
@@ -80,7 +73,6 @@ impl SystemStatusBackend for Win32SystemStatusBackend {
 
         HostSystemStatus {
             pc_battery_percent,
-            pc_plugged_in,
             audio,
             local_time_hhmm: Local::now().format("%H:%M").to_string(),
         }

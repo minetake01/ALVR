@@ -781,7 +781,6 @@ mod tests {
         fn query_status(&mut self) -> HostSystemStatus {
             HostSystemStatus {
                 pc_battery_percent: None,
-                pc_plugged_in: None,
                 audio: AudioDeviceVolume {
                     master_volume: 1.0,
                     muted: false,

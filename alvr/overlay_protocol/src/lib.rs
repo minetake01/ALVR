@@ -95,7 +95,6 @@ pub enum OverlayShape {
 pub struct OverlayPanelConfig {
     pub id: OverlayId,
     pub source_id: CaptureSourceId,
-    pub visible: bool,
     pub anchor: OverlayAnchor,
     pub local_pose: Pose,
     pub width_meters: f32,
@@ -157,7 +156,6 @@ pub struct HostNotification {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct HostSystemStatus {
     pub pc_battery_percent: Option<u8>,
-    pub pc_plugged_in: Option<bool>,
     pub audio: AudioDeviceVolume,
     pub local_time_hhmm: String,
 }
@@ -169,7 +167,6 @@ pub struct StreamMetricsSnapshot {
     pub server_fps: f32,
     pub total_latency_ms: f32,
     pub game_latency_ms: f32,
-    pub server_compositor_ms: f32,
     pub encode_latency_ms: f32,
     pub network_latency_ms: f32,
     pub decode_latency_ms: f32,
