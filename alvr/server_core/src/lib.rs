@@ -407,6 +407,8 @@ impl ServerCoreContext {
         static STREAM_CORRUPTED: AtomicBool = AtomicBool::new(true);
         static LAST_IDR_INSTANT: LazyLock<Mutex<Instant>> =
             LazyLock::new(|| Mutex::new(Instant::now()));
+        static LAST_IDR_REQUEST_INSTANT: LazyLock<Mutex<Instant>> =
+            LazyLock::new(|| Mutex::new(Instant::now() - Duration::from_secs(1)));
 
         if let Some(sender) = &*self.connection_context.video_channel_sender.lock() {
             let buffer_size = nal_buffer.len();
@@ -471,6 +473,14 @@ impl ServerCoreContext {
                     warn!("Dropping video packet. Reason: Can't push to network");
                 }
             } else {
+                let mut last_req = LAST_IDR_REQUEST_INSTANT.lock();
+                if last_req.elapsed() >= Duration::from_millis(200) {
+                    *last_req = Instant::now();
+                    self.connection_context
+                        .events_sender
+                        .send(ServerCoreEvent::RequestIDR)
+                        .ok();
+                }
                 warn!("Dropping video packet. Reason: Waiting for IDR frame");
             }
 
