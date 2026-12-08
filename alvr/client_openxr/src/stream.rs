@@ -2,6 +2,7 @@ use crate::{
     graphics::{self, ProjectionLayerAlphaConfig, ProjectionLayerBuilder},
     interaction::{self, InteractionContext, InteractionSourcesConfig},
     overlay::{OpenXrOverlayPipeline, OverlayLayerItem},
+    ui_audio::{UiAudioHandle, UiAudioPlayer},
 };
 use alvr_client_core::{
     ClientCoreContext, VideoFrameMetadata,
@@ -98,6 +99,7 @@ pub struct StreamContext {
     renderer: StreamRenderer,
     decoder: Option<(VideoDecoderConfig, VideoDecoderSource)>,
     overlay: OpenXrOverlayPipeline,
+    ui_audio: UiAudioPlayer,
     latest_overlay_poses: Arc<RwLock<(Pose, [Option<Pose>; 2])>>,
     use_custom_reprojection: bool,
 }
@@ -227,6 +229,7 @@ impl StreamContext {
             config.decoder_options.clone(),
             config.force_software_decoder,
         );
+        let ui_audio = UiAudioPlayer::new();
 
         let mut this = StreamContext {
             use_custom_reprojection: core_ctx.platform().is_yvr(),
@@ -247,6 +250,7 @@ impl StreamContext {
             renderer,
             decoder: None,
             overlay,
+            ui_audio,
             latest_overlay_poses: Arc::new(RwLock::new((Pose::IDENTITY, [None, None]))),
         };
 
@@ -293,6 +297,7 @@ impl StreamContext {
             let refresh_rate = self.config.refresh_rate_hint;
             let running = Arc::clone(&self.input_thread_running);
             let overlay_manager = self.overlay.manager();
+            let ui_audio = self.ui_audio.handle();
             let latest_overlay_poses = Arc::clone(&self.latest_overlay_poses);
             move || {
                 stream_input_loop(
@@ -304,6 +309,7 @@ impl StreamContext {
                     refresh_rate,
                     running,
                     overlay_manager,
+                    ui_audio,
                     latest_overlay_poses,
                 )
             }
@@ -562,6 +568,7 @@ fn stream_input_loop(
     refresh_rate: f32,
     running: Arc<RelaxedAtomic>,
     overlay_manager: Arc<Mutex<OverlayManager>>,
+    ui_audio: UiAudioHandle,
     latest_overlay_poses: Arc<RwLock<(Pose, [Option<Pose>; 2])>>,
 ) {
     let mut last_controller_poses = [Pose::IDENTITY; 2];
@@ -689,15 +696,40 @@ fn stream_input_loop(
             [overlay_hands[0].wrist_pose, overlay_hands[1].wrist_pose],
         );
 
-        let (filtered_buttons, overlay_packets) = overlay_manager.lock().update_interaction(
-            Instant::now(),
-            head_motion.pose,
-            overlay_hands,
-            raw_button_entries,
-            interaction::classify_button_hand,
-        );
+        let (filtered_buttons, overlay_packets, feedback_events) = {
+            let mut mgr = overlay_manager.lock();
+            let (filtered, packets) = mgr.update_interaction(
+                Instant::now(),
+                head_motion.pose,
+                overlay_hands,
+                raw_button_entries,
+                interaction::classify_button_hand,
+            );
+            let feedback = mgr.take_feedback();
+            (filtered, packets, feedback)
+        };
         for packet in overlay_packets {
             core_ctx.send_overlay_packet(packet);
+        }
+        if !feedback_events.is_empty() {
+            let has_haptics = feedback_events.iter().any(|ev| ev.haptic.is_some());
+            let int_ctx_guard = has_haptics.then(|| interaction_ctx.read());
+            for ev in feedback_events {
+                if let (Some(haptic), Some(int_ctx)) = (ev.haptic, int_ctx_guard.as_deref()) {
+                    let action = &int_ctx.hands_interaction[haptic.hand as usize].vibration_action;
+                    let _ = action.apply_feedback(
+                        &xr_session,
+                        xr::Path::NULL,
+                        &xr::HapticVibration::new()
+                            .amplitude(haptic.amplitude.clamp(0.0, 1.0))
+                            .frequency(haptic.frequency_hz.max(0.0))
+                            .duration(xr::Duration::from_nanos(haptic.duration.as_nanos() as _)),
+                    );
+                }
+                if let Some(sound) = ev.sound {
+                    ui_audio.play(sound);
+                }
+            }
         }
 
         // Even though the server is already adding the motion-to-photon latency, here we use

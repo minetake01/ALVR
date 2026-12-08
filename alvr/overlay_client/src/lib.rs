@@ -1,3 +1,4 @@
+pub mod feedback;
 pub mod geometry;
 pub mod input_mask;
 pub mod laser;
@@ -7,6 +8,7 @@ pub mod storage;
 pub mod ui_canvas;
 pub mod ui_widgets;
 
+pub use feedback::{HapticPulse, UiFeedbackCue, UiFeedbackEvent, UiSoundEvent, UiSoundKind, UiSoundMixer};
 pub use geometry::{
     CYLINDER_DEFAULT_ANGLE_RAD, CYLINDER_MAX_ANGLE_RAD, CYLINDER_MIN_ANGLE_RAD, HitResult, Ray,
     cylinder_layer_pose, cylinder_radius, face_viewer, intersect_ray_panel, laser_beam_quad_pose,

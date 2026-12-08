@@ -6,6 +6,7 @@ mod lobby;
 mod overlay;
 mod passthrough;
 mod stream;
+mod ui_audio;
 
 use crate::stream::ParsedStreamConfig;
 use alvr_client_core::{ClientCapabilities, ClientCoreContext, ClientCoreEvent};

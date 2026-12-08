@@ -24,6 +24,8 @@ pub struct GlobalOverlayPrefs {
     pub dominant_hand: DominantHand,
     pub right_click_mode: RightClickMode,
     pub reduced_motion: bool,
+    pub ui_haptics: bool,
+    pub ui_sounds: bool,
     pub pointer_smoothing: f32,
     pub scroll_speed: f32,
     pub glance_sensitivity: GlanceSensitivity,
@@ -56,6 +58,8 @@ impl GlobalOverlayPrefs {
             dominant_hand: DominantHand::Right,
             right_click_mode: RightClickMode::TouchModTrigger,
             reduced_motion: false,
+            ui_haptics: true,
+            ui_sounds: true,
             pointer_smoothing: 0.40,
             scroll_speed: 0.28,
             glance_sensitivity: GlanceSensitivity::Normal,
@@ -331,6 +335,8 @@ pub enum GlobalSettingsAction {
     SetDominantHand(DominantHand),
     SetRightClickMode(RightClickMode),
     SetReducedMotion(bool),
+    SetUiHaptics(bool),
+    SetUiSounds(bool),
     SetGlanceSensitivity(GlanceSensitivity),
     SetOrientationMode(OrientationMode),
     SetDefaultCurved(bool),
@@ -2537,9 +2543,9 @@ pub fn build_global_settings_buttons(
                     if prefs.reduced_motion { ButtonStyle::Active } else { ButtonStyle::Subtle },
                     GlobalSettingsAction::SetReducedMotion(true),
                 ),
-                // Right Col: Pointer Smoothing + Scroll Speed
+                // Right Col: Pointer Smoothing + Scroll Speed + UI Feedback toggles
                 UiButton {
-                    rect_uv: [0.525, 0.35, 0.965, 0.57],
+                    rect_uv: [0.525, 0.305, 0.965, 0.475],
                     extra_rect_uv: None,
                     label: "Pointer Smoothing".into(),
                     value_text: Some(format!("{:.0}%", smooth_frac * 100.0)),
@@ -2549,7 +2555,7 @@ pub fn build_global_settings_buttons(
                     action: GlobalSettingsAction::DragSlider(GlobalSliderKind::PointerSmoothing),
                 },
                 UiButton {
-                    rect_uv: [0.525, 0.61, 0.965, 0.83],
+                    rect_uv: [0.525, 0.495, 0.965, 0.665],
                     extra_rect_uv: None,
                     label: "Scroll Speed".into(),
                     value_text: Some(format!("{:.0}%", scroll_frac * 100.0)),
@@ -2558,6 +2564,18 @@ pub fn build_global_settings_buttons(
                     slider_value: Some(scroll_frac),
                     action: GlobalSettingsAction::DragSlider(GlobalSliderKind::ScrollSpeed),
                 },
+                UiButton::simple(
+                    [0.525, 0.745, 0.738, 0.855],
+                    if prefs.ui_haptics { "Haptics: On" } else { "Haptics: Off" },
+                    if prefs.ui_haptics { ButtonStyle::Active } else { ButtonStyle::Subtle },
+                    GlobalSettingsAction::SetUiHaptics(!prefs.ui_haptics),
+                ),
+                UiButton::simple(
+                    [0.752, 0.745, 0.965, 0.855],
+                    if prefs.ui_sounds { "Sounds: On" } else { "Sounds: Off" },
+                    if prefs.ui_sounds { ButtonStyle::Active } else { ButtonStyle::Subtle },
+                    GlobalSettingsAction::SetUiSounds(!prefs.ui_sounds),
+                ),
             ]);
         }
         SettingsTab::Display => {
@@ -2906,13 +2924,14 @@ pub fn render_global_settings(
             canvas.draw_text_weighted("DOMINANT HAND", 0.038 * w, 0.302 * h, 240.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
             canvas.draw_text_weighted("RIGHT-CLICK (A/X + TRIGGER)", 0.038 * w, 0.512 * h, 270.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
             canvas.draw_text_weighted("MOTION & ANIMATIONS", 0.038 * w, 0.722 * h, 250.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
-            canvas.fill_rounded_rect(0.525 * w, 0.865 * h, 0.44 * w, 0.095 * h, 10.0, Rgba::CARD_BG);
+            canvas.draw_text_weighted("UI FEEDBACK", 0.528 * w, 0.700 * h, 240.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
+            canvas.fill_rounded_rect(0.525 * w, 0.880 * h, 0.44 * w, 0.085 * h, 10.0, Rgba::CARD_BG);
             canvas.draw_text_in_rect(
                 "Grip+Trig: Scale  •  2x Left X: Toggle",
                 0.53 * w,
-                0.865 * h,
+                0.880 * h,
                 0.43 * w,
-                0.095 * h,
+                0.085 * h,
                 13.0,
                 FontWeight::Regular,
                 Rgba::TEXT_MUTED,

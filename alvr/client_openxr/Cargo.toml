@@ -26,6 +26,7 @@ openxr = "0.21"
 # Application Context. Some unidentified dependency still assumes Activity context, causing freezes.
 android-activity = { version = "=0.6.0", features = ["native-activity"] }
 libc = "0.2"
+ndk = { version = "0.9", features = ["api-level-28", "audio"] }
 ndk-context = "0.1"
 
 [package.metadata.android]

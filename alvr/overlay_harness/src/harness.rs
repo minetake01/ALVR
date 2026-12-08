@@ -10,8 +10,8 @@ use alvr_common::{
     glam::{Quat, UVec2, Vec3},
 };
 use alvr_overlay_client::{
-    HandOverlayInput, OverlayManager, RenderOverlayPanel, RenderUiSurface, UiSurfaceKind,
-    ui_canvas::UiCanvas,
+    HandOverlayInput, OverlayManager, RenderOverlayPanel, RenderUiSurface, UiFeedbackEvent,
+    UiSurfaceKind, ui_canvas::UiCanvas,
 };
 use alvr_overlay_protocol::{
     MouseButton, OverlayClientPacket, OverlayKeyEvent, OverlayPointerEvent, OverlayServerPacket,
@@ -146,7 +146,12 @@ impl Harness {
     }
 
     /// One input tick (the Quest client runs this at 3x the display rate).
-    pub fn update_input(&mut self, now: Instant, head: Pose, hands: [HandOverlayInput; 2]) {
+    pub fn update_input(
+        &mut self,
+        now: Instant,
+        head: Pose,
+        hands: [HandOverlayInput; 2],
+    ) -> Vec<UiFeedbackEvent> {
         self.last_head = head;
         self.last_hands = hands;
         // The real server streams metrics/status about once per second.
@@ -163,6 +168,7 @@ impl Harness {
             .manager
             .update_interaction(now, head, hands, vec![], |_| None);
         self.pump(packets);
+        self.manager.take_feedback()
     }
 
     /// Per-frame render data. Returns the panels and UI surfaces to submit as layers.

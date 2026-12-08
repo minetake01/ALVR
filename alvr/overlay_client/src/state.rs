@@ -1,4 +1,5 @@
 use crate::{
+    feedback::{UiFeedbackCue, UiFeedbackEvent},
     geometry::{
         CYLINDER_DEFAULT_ANGLE_RAD, CYLINDER_MAX_ANGLE_RAD, CYLINDER_MIN_ANGLE_RAD, HitResult, Ray,
         cylinder_sagitta, face_viewer, intersect_ray_panel, intersect_ray_quad,
@@ -58,6 +59,8 @@ const WRIST_GAZE_MAX_DIST_M: f32 = 0.68;
 const DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(360);
 const PINCH_PRESS_THRESHOLD_M: f32 = 0.022;
 const PINCH_RELEASE_THRESHOLD_M: f32 = 0.032;
+const HOVER_FEEDBACK_COOLDOWN: Duration = Duration::from_millis(30);
+const SLIDER_DETENT_STEPS: f32 = 20.0;
 
 // Optical Slate physical proportions (compact wrist watch, slim control rail, crisp popovers)
 const TOOLBAR_SIZE_M: Vec2 = Vec2::new(0.33, 0.048);
@@ -490,6 +493,9 @@ pub struct OverlayManager {
     active_lasers: [Option<LaserVisual>; 2],
     hovered_panel: [Option<(OverlayId, HitResult)>; 2],
     pending_packets: Vec<OverlayClientPacket>,
+    pending_feedback: Vec<UiFeedbackEvent>,
+    last_hover_feedback: [Option<Instant>; 2],
+    last_slider_detent: [Option<i32>; 2],
     last_error: Option<String>,
     layout_feedback: Option<(Instant, LayoutSlotFeedback)>,
     global_slider_dirty: bool,
@@ -622,6 +628,9 @@ impl OverlayManager {
             active_lasers: [None; 2],
             hovered_panel: [None; 2],
             pending_packets: vec![OverlayClientPacket::RequestSources],
+            pending_feedback: Vec::new(),
+            last_hover_feedback: [None; 2],
+            last_slider_detent: [None; 2],
             last_error: None,
             layout_feedback: None,
             global_slider_dirty: false,
@@ -630,6 +639,17 @@ impl OverlayManager {
 
     pub fn is_visible(&self) -> bool {
         self.visible
+    }
+
+    /// Drains queued haptic and sound feedback events emitted since the last call.
+    pub fn take_feedback(&mut self) -> Vec<UiFeedbackEvent> {
+        std::mem::take(&mut self.pending_feedback)
+    }
+
+    fn emit_feedback(&mut self, cue: UiFeedbackCue, hand: Option<HandSide>) {
+        if let Some(ev) = cue.resolve(hand, self.prefs.ui_haptics, self.prefs.ui_sounds) {
+            self.pending_feedback.push(ev);
+        }
     }
 
     pub fn set_hmd_battery(&mut self, percent: u8) {
@@ -644,6 +664,7 @@ impl OverlayManager {
                     "HMD Battery Low",
                     &format!("Headset battery is at {clamped}%"),
                 );
+                self.emit_feedback(UiFeedbackCue::Notification, None);
             }
         } else if clamped > warn_pct.saturating_add(5) {
             self.low_battery_alerted = false;
@@ -979,6 +1000,7 @@ impl OverlayManager {
                     while self.notifications.len() > MAX_NOTIFICATIONS {
                         self.notifications.pop_front();
                     }
+                    self.emit_feedback(UiFeedbackCue::Notification, None);
                 }
             }
             OverlayServerPacket::Error(msg) => {
@@ -1031,6 +1053,14 @@ impl OverlayManager {
 
     pub fn toggle_visibility(&mut self, head_pose: Pose) {
         self.visible = !self.visible;
+        self.emit_feedback(
+            if self.visible {
+                UiFeedbackCue::OverlayShow
+            } else {
+                UiFeedbackCue::OverlayHide
+            },
+            Some(HandSide::Left),
+        );
         if self.visible {
             if std::mem::take(&mut self.global_settings_hidden_by_toggle) {
                 self.global_settings_open = true;
@@ -1573,11 +1603,13 @@ impl OverlayManager {
                     }
                 }
             } else {
+                let grab_hand = grab.hand;
                 let should_persist_prefs = matches!(
                     grab.target,
                     GrabTarget::WristWatch | GrabTarget::Keyboard | GrabTarget::Numpad
                 );
                 self.grab = None;
+                self.emit_feedback(UiFeedbackCue::GrabEnd, Some(grab_hand));
                 if should_persist_prefs {
                     self.persist_prefs();
                 }
@@ -1640,6 +1672,7 @@ impl OverlayManager {
                 self.click_anchor[hand_idx] = None;
                 self.last_sent_panel_uv[hand_idx] = None;
                 self.active_ui_slider[hand_idx] = None;
+                self.last_slider_detent[hand_idx] = None;
                 self.hovered_panel[hand_idx] = None;
                 self.hovered_ui[hand_idx] = None;
                 self.active_lasers[hand_idx] = None;
@@ -1660,6 +1693,7 @@ impl OverlayManager {
             // vertically off the track or slightly past the left/right edges.
             if !primary_now || self.grab.as_ref().is_some_and(|g| g.hand == side) {
                 self.active_ui_slider[hand_idx] = None;
+                self.last_slider_detent[hand_idx] = None;
             }
             if primary_now && let Some(active) = self.active_ui_slider[hand_idx] {
                 let surface_geom = match active.surface {
@@ -1689,12 +1723,13 @@ impl OverlayManager {
                             Some(self.wrist_visible_until.map_or(until, |prev| prev.max(until)));
                     }
                     let frac = slider_fraction_from_rect(active.rect_uv, hit.uv);
-                    self.apply_active_slider(active.target, frac, false);
+                    self.apply_active_slider(hand_idx, side, active.target, frac, false);
                     self.prev_primary[hand_idx] = primary_now;
                     self.prev_secondary[hand_idx] = secondary_now;
                     continue;
                 } else {
                     self.active_ui_slider[hand_idx] = None;
+                    self.last_slider_detent[hand_idx] = None;
                 }
             }
 
@@ -1853,20 +1888,34 @@ impl OverlayManager {
                                 two_hand_base_dist: None,
                                 two_hand_base_width: base_w,
                             });
+                            self.emit_feedback(UiFeedbackCue::GrabStart, Some(side));
                         }
                     }
 
                     if self.grab.as_ref().is_none_or(|g| g.hand != side) {
+                        let prev_hovered = self.hovered_ui[hand_idx];
                         let btn_idx = self.handle_ui_interaction(
                             now,
                             hand_idx,
+                            side,
                             kind,
                             hit.uv,
                             primary_just_pressed,
                             primary_now,
                             head_pose,
                         );
-                        self.hovered_ui[hand_idx] = Some((kind, btn_idx));
+                        let new_hovered = Some((kind, btn_idx));
+                        self.hovered_ui[hand_idx] = new_hovered;
+                        if btn_idx.is_some()
+                            && new_hovered != prev_hovered
+                            && !primary_just_pressed
+                            && self.last_hover_feedback[hand_idx].is_none_or(|t| {
+                                now.saturating_duration_since(t) >= HOVER_FEEDBACK_COOLDOWN
+                            })
+                        {
+                            self.last_hover_feedback[hand_idx] = Some(now);
+                            self.emit_feedback(UiFeedbackCue::Hover, Some(side));
+                        }
                     } else {
                         self.hovered_ui[hand_idx] = Some((kind, None));
                     }
@@ -1899,6 +1948,7 @@ impl OverlayManager {
                             two_hand_base_dist: None,
                             two_hand_base_width: base_w,
                         });
+                        self.emit_feedback(UiFeedbackCue::GrabStart, Some(side));
                     } else if self.grab.as_ref().is_none_or(|g| g.hand != side) {
                         // Click-lock micro-drag deadzone: prevents trigger-pull tremor from
                         // turning clicks on small desktop controls into accidental micro-drags.
@@ -1955,6 +2005,7 @@ impl OverlayManager {
                         if primary_just_pressed {
                             if self.has_panel_popover_open() {
                                 self.close_panel_popovers();
+                                self.emit_feedback(UiFeedbackCue::ToggleOff, Some(side));
                             } else {
                                 let use_right = match self.prefs.right_click_mode {
                                     RightClickMode::TouchModTrigger => hand.right_click_touch_mod,
@@ -1976,6 +2027,7 @@ impl OverlayManager {
                                         pressed: true,
                                     },
                                 ));
+                                self.emit_feedback(UiFeedbackCue::PanelClick, Some(side));
                             }
                         } else if !primary_now && self.prev_primary[hand_idx] {
                             if let Some(btn) = self.active_mouse_btn[hand_idx].take() {
@@ -2010,6 +2062,9 @@ impl OverlayManager {
                                     pressed: secondary_now,
                                 },
                             ));
+                            if secondary_now {
+                                self.emit_feedback(UiFeedbackCue::PanelClick, Some(side));
+                            }
                         }
 
                         if hand.stick.length_squared() > 0.04 {
@@ -2031,6 +2086,7 @@ impl OverlayManager {
                         && self.has_panel_popover_open()
                     {
                         self.close_panel_popovers();
+                        self.emit_feedback(UiFeedbackCue::ToggleOff, Some(side));
                     }
                     if let Some(btn) = self.active_mouse_btn[hand_idx].take()
                         && let Some((prev_id, prev_hit)) = self.hovered_panel[hand_idx]
@@ -2092,8 +2148,20 @@ impl OverlayManager {
         (filtered, std::mem::take(&mut self.pending_packets))
     }
 
-    fn apply_active_slider(&mut self, target: ActiveSliderTarget, frac: f32, clicked: bool) {
+    fn apply_active_slider(
+        &mut self,
+        hand_idx: usize,
+        side: HandSide,
+        target: ActiveSliderTarget,
+        frac: f32,
+        clicked: bool,
+    ) {
         let f = frac.clamp(0.0, 1.0);
+        let detent = (f * SLIDER_DETENT_STEPS).round() as i32;
+        if clicked || self.last_slider_detent[hand_idx] != Some(detent) {
+            self.last_slider_detent[hand_idx] = Some(detent);
+            self.emit_feedback(UiFeedbackCue::SliderTick { value: f }, Some(side));
+        }
         match target {
             ActiveSliderTarget::Panel(id, slider_kind) => {
                 self.apply_panel_slider(id, slider_kind, f);
@@ -2141,6 +2209,7 @@ impl OverlayManager {
         &mut self,
         now: Instant,
         hand_idx: usize,
+        side: HandSide,
         kind: UiSurfaceKind,
         uv: Vec2,
         clicked: bool,
@@ -2164,7 +2233,8 @@ impl OverlayManager {
                 );
                 let (idx, action) = hit_test_buttons(&buttons, uv)?;
                 if clicked {
-                    self.execute_toolbar_action(action, head_pose);
+                    let cue = self.execute_toolbar_action(action, head_pose);
+                    self.emit_feedback(cue, Some(side));
                 }
                 Some(idx)
             }
@@ -2187,12 +2257,13 @@ impl OverlayManager {
                                 });
                             }
                             let frac = buttons[idx].slider_fraction_from_uv(uv);
-                            self.apply_active_slider(target, frac, clicked);
+                            self.apply_active_slider(hand_idx, side, target, frac, clicked);
                         }
                     }
                     other => {
                         if clicked {
-                            self.execute_settings_action(other, head_pose);
+                            let cue = self.execute_settings_action(other, head_pose);
+                            self.emit_feedback(cue, Some(side));
                         }
                     }
                 }
@@ -2206,15 +2277,32 @@ impl OverlayManager {
                 );
                 let (idx, action) = hit_test_buttons(&buttons, uv)?;
                 if clicked {
-                    match action {
+                    let cue = match action {
                         WristWatchAction::AddPanel => {
-                            self.add_primary_panel(head_pose);
+                            if self.add_primary_panel(head_pose) {
+                                UiFeedbackCue::Confirm
+                            } else {
+                                UiFeedbackCue::Click
+                            }
                         }
-                        WristWatchAction::ToggleKeyboard => self.toggle_keyboard(head_pose),
+                        WristWatchAction::ToggleKeyboard => {
+                            self.toggle_keyboard(head_pose);
+                            if self.keyboard_open {
+                                UiFeedbackCue::ToggleOn
+                            } else {
+                                UiFeedbackCue::ToggleOff
+                            }
+                        }
                         WristWatchAction::ToggleQuickMenu => {
                             self.wrist_menu_open = !self.wrist_menu_open;
+                            if self.wrist_menu_open {
+                                UiFeedbackCue::ToggleOn
+                            } else {
+                                UiFeedbackCue::ToggleOff
+                            }
                         }
-                    }
+                    };
+                    self.emit_feedback(cue, Some(side));
                 }
                 Some(idx)
             }
@@ -2243,12 +2331,19 @@ impl OverlayManager {
                                 });
                             }
                             let frac = buttons[idx].slider_fraction_from_uv(uv);
-                            self.apply_active_slider(ActiveSliderTarget::WristVolume, frac, clicked);
+                            self.apply_active_slider(
+                                hand_idx,
+                                side,
+                                ActiveSliderTarget::WristVolume,
+                                frac,
+                                clicked,
+                            );
                         }
                     }
                     other => {
                         if clicked {
-                            self.execute_wrist_menu_action(now, other, head_pose);
+                            let cue = self.execute_wrist_menu_action(now, other, head_pose);
+                            self.emit_feedback(cue, Some(side));
                         }
                     }
                 }
@@ -2258,7 +2353,8 @@ impl OverlayManager {
                 let buttons = build_picker_buttons(&self.available_sources, self.picker_page);
                 let (idx, action) = hit_test_buttons(&buttons, uv)?;
                 if clicked {
-                    self.execute_picker_action(action, head_pose);
+                    let cue = self.execute_picker_action(action, head_pose);
+                    self.emit_feedback(cue, Some(side));
                 }
                 Some(idx)
             }
@@ -2266,7 +2362,8 @@ impl OverlayManager {
                 self.ensure_keyboard_buttons();
                 let (idx, action) = hit_test_buttons(&self.cached_kb_buttons, uv)?;
                 if clicked {
-                    self.execute_keyboard_action(action, head_pose);
+                    let cue = self.execute_keyboard_action(action, head_pose);
+                    self.emit_feedback(cue, Some(side));
                 }
                 Some(idx)
             }
@@ -2274,7 +2371,8 @@ impl OverlayManager {
                 self.ensure_numpad_buttons();
                 let (idx, action) = hit_test_buttons(&self.cached_np_buttons, uv)?;
                 if clicked {
-                    self.execute_numpad_action(action);
+                    let cue = self.execute_numpad_action(action);
+                    self.emit_feedback(cue, Some(side));
                 }
                 Some(idx)
             }
@@ -2282,10 +2380,21 @@ impl OverlayManager {
                 let buttons = build_metrics_buttons(self.metrics_pinned);
                 let (idx, action) = hit_test_buttons(&buttons, uv)?;
                 if clicked {
-                    match action {
-                        MetricsAction::TogglePin => self.metrics_pinned = !self.metrics_pinned,
-                        MetricsAction::Close => self.metrics_open = false,
-                    }
+                    let cue = match action {
+                        MetricsAction::TogglePin => {
+                            self.metrics_pinned = !self.metrics_pinned;
+                            if self.metrics_pinned {
+                                UiFeedbackCue::ToggleOn
+                            } else {
+                                UiFeedbackCue::ToggleOff
+                            }
+                        }
+                        MetricsAction::Close => {
+                            self.metrics_open = false;
+                            UiFeedbackCue::Close
+                        }
+                    };
+                    self.emit_feedback(cue, Some(side));
                 }
                 Some(idx)
             }
@@ -2311,12 +2420,13 @@ impl OverlayManager {
                                 });
                             }
                             let frac = buttons[idx].slider_fraction_from_uv(uv);
-                            self.apply_active_slider(target, frac, clicked);
+                            self.apply_active_slider(hand_idx, side, target, frac, clicked);
                         }
                     }
                     other => {
                         if clicked {
-                            self.execute_global_settings_action(now, other, head_pose);
+                            let cue = self.execute_global_settings_action(now, other, head_pose);
+                            self.emit_feedback(cue, Some(side));
                         }
                     }
                 }
@@ -2404,11 +2514,12 @@ impl OverlayManager {
         }
     }
 
-    fn execute_toolbar_action(&mut self, action: ToolbarAction, _head_pose: Pose) {
+    fn execute_toolbar_action(&mut self, action: ToolbarAction, _head_pose: Pose) -> UiFeedbackCue {
         match action {
             ToolbarAction::OpenSourcePicker(id) => {
                 if self.picker_panel == Some(id) {
                     self.picker_panel = None;
+                    UiFeedbackCue::ToggleOff
                 } else {
                     self.settings_panel = None;
                     self.settings_anchor_height_m = None;
@@ -2416,16 +2527,19 @@ impl OverlayManager {
                     self.picker_page = 0;
                     self.pending_packets
                         .push(OverlayClientPacket::RequestSources);
+                    UiFeedbackCue::ToggleOn
                 }
             }
             ToolbarAction::ToggleSettings(id) => {
                 if self.settings_panel == Some(id) {
                     self.settings_panel = None;
                     self.settings_anchor_height_m = None;
+                    UiFeedbackCue::ToggleOff
                 } else {
                     self.picker_panel = None;
                     self.settings_panel = Some(id);
                     self.settings_anchor_height_m = None;
+                    UiFeedbackCue::ToggleOn
                 }
             }
             ToolbarAction::ClosePanel(id) => {
@@ -2448,11 +2562,12 @@ impl OverlayManager {
                     self.sync_active_tiles();
                 }
                 self.update_streaming_state();
+                UiFeedbackCue::Close
             }
         }
     }
 
-    fn execute_settings_action(&mut self, action: SettingsAction, head_pose: Pose) {
+    fn execute_settings_action(&mut self, action: SettingsAction, head_pose: Pose) -> UiFeedbackCue {
         match action {
             SettingsAction::TogglePin(id) => {
                 let entry = self
@@ -2460,6 +2575,11 @@ impl OverlayManager {
                     .entry(id)
                     .or_insert_with(PanelUiExtras::new);
                 entry.pinned = !entry.pinned;
+                if entry.pinned {
+                    UiFeedbackCue::ToggleOn
+                } else {
+                    UiFeedbackCue::ToggleOff
+                }
             }
             SettingsAction::ToggleMoveLock(id) => {
                 let entry = self
@@ -2467,21 +2587,42 @@ impl OverlayManager {
                     .entry(id)
                     .or_insert_with(PanelUiExtras::new);
                 entry.move_locked = !entry.move_locked;
+                if entry.move_locked {
+                    UiFeedbackCue::ToggleOn
+                } else {
+                    UiFeedbackCue::ToggleOff
+                }
             }
             SettingsAction::ToggleCurve(id) => {
+                let mut curved = false;
                 if let Some(panel) = self.panels.iter_mut().find(|p| p.id == id) {
                     panel.shape = match panel.shape {
                         OverlayShape::Cylinder { .. } => OverlayShape::Quad,
-                        OverlayShape::Quad if self.supports_cylinder => OverlayShape::Cylinder {
-                            central_angle: CYLINDER_DEFAULT_ANGLE_RAD,
-                        },
+                        OverlayShape::Quad if self.supports_cylinder => {
+                            curved = true;
+                            OverlayShape::Cylinder {
+                                central_angle: CYLINDER_DEFAULT_ANGLE_RAD,
+                            }
+                        }
                         OverlayShape::Quad => OverlayShape::Quad,
                     };
                 }
+                if curved {
+                    UiFeedbackCue::ToggleOn
+                } else {
+                    UiFeedbackCue::ToggleOff
+                }
             }
             SettingsAction::ToggleBlockInput(id) => {
+                let mut blocked = false;
                 if let Some(panel) = self.panels.iter_mut().find(|p| p.id == id) {
                     panel.interactive = !panel.interactive;
+                    blocked = !panel.interactive;
+                }
+                if blocked {
+                    UiFeedbackCue::ToggleOn
+                } else {
+                    UiFeedbackCue::ToggleOff
                 }
             }
             SettingsAction::SetAnchor(id, anchor) => {
@@ -2505,8 +2646,9 @@ impl OverlayManager {
                         },
                     };
                 }
+                UiFeedbackCue::Click
             }
-            SettingsAction::DragSlider(_, _) => {}
+            SettingsAction::DragSlider(_, _) => UiFeedbackCue::Click,
         }
     }
 
@@ -2550,13 +2692,19 @@ impl OverlayManager {
         }
     }
 
-    fn execute_wrist_menu_action(&mut self, _now: Instant, action: WristMenuAction, head_pose: Pose) {
+    fn execute_wrist_menu_action(
+        &mut self,
+        _now: Instant,
+        action: WristMenuAction,
+        head_pose: Pose,
+    ) -> UiFeedbackCue {
         match action {
             WristMenuAction::RecenterWorldPanels => {
                 if !self.visible {
                     self.toggle_visibility(head_pose);
                 }
                 self.recenter_world_panels(head_pose);
+                UiFeedbackCue::Confirm
             }
             WristMenuAction::ToggleMetrics => {
                 self.metrics_open = !self.metrics_open;
@@ -2566,11 +2714,17 @@ impl OverlayManager {
                     p.position += p.orientation * Vec3::new(-0.22, 0.08, 0.0);
                     p.orientation = face_viewer(p.position, head_pose, self.prefs.orientation_mode);
                     self.metrics_pose = p;
+                    UiFeedbackCue::ToggleOn
+                } else {
+                    UiFeedbackCue::ToggleOff
                 }
             }
             WristMenuAction::ToggleGlobalSettings => {
-                if self.global_settings_open && self.global_settings_tab != SettingsTab::Layouts {
+                let opened = if self.global_settings_open
+                    && self.global_settings_tab != SettingsTab::Layouts
+                {
                     self.global_settings_open = false;
+                    false
                 } else {
                     if self.global_settings_tab == SettingsTab::Layouts {
                         self.global_settings_tab = SettingsTab::General;
@@ -2578,19 +2732,34 @@ impl OverlayManager {
                     if !self.global_settings_open {
                         self.open_global_settings_panel(head_pose);
                     }
-                }
+                    true
+                };
                 self.global_settings_hidden_by_toggle = false;
+                if opened {
+                    UiFeedbackCue::ToggleOn
+                } else {
+                    UiFeedbackCue::ToggleOff
+                }
             }
             WristMenuAction::ToggleLayouts => {
-                if self.global_settings_open && self.global_settings_tab == SettingsTab::Layouts {
+                let opened = if self.global_settings_open
+                    && self.global_settings_tab == SettingsTab::Layouts
+                {
                     self.global_settings_open = false;
+                    false
                 } else {
                     self.global_settings_tab = SettingsTab::Layouts;
                     if !self.global_settings_open {
                         self.open_global_settings_panel(head_pose);
                     }
-                }
+                    true
+                };
                 self.global_settings_hidden_by_toggle = false;
+                if opened {
+                    UiFeedbackCue::ToggleOn
+                } else {
+                    UiFeedbackCue::ToggleOff
+                }
             }
             WristMenuAction::CloseAllPanels => {
                 self.panels.clear();
@@ -2600,6 +2769,7 @@ impl OverlayManager {
                 self.close_panel_popovers();
                 self.visible = false;
                 self.update_streaming_state();
+                UiFeedbackCue::Close
             }
             WristMenuAction::ToggleMute => {
                 let muted = !self.system_status.audio.muted;
@@ -2609,8 +2779,13 @@ impl OverlayManager {
                         volume: self.system_status.audio.master_volume,
                         muted,
                     });
+                if muted {
+                    UiFeedbackCue::ToggleOff
+                } else {
+                    UiFeedbackCue::ToggleOn
+                }
             }
-            WristMenuAction::DragVolume => {}
+            WristMenuAction::DragVolume => UiFeedbackCue::Click,
         }
     }
 
@@ -2627,9 +2802,10 @@ impl OverlayManager {
         now: Instant,
         action: GlobalSettingsAction,
         head_pose: Pose,
-    ) {
+    ) -> UiFeedbackCue {
         let mut prefs_changed = false;
         let mut host_shared_changed = false;
+        let mut cue = UiFeedbackCue::Click;
         match action {
             GlobalSettingsAction::SelectTab(tab) => self.global_settings_tab = tab,
             GlobalSettingsAction::SetDominantHand(h) => {
@@ -2643,6 +2819,24 @@ impl OverlayManager {
             GlobalSettingsAction::SetReducedMotion(r) => {
                 self.prefs.reduced_motion = r;
                 prefs_changed = true;
+            }
+            GlobalSettingsAction::SetUiHaptics(enabled) => {
+                self.prefs.ui_haptics = enabled;
+                prefs_changed = true;
+                cue = if enabled {
+                    UiFeedbackCue::ToggleOn
+                } else {
+                    UiFeedbackCue::ToggleOff
+                };
+            }
+            GlobalSettingsAction::SetUiSounds(enabled) => {
+                self.prefs.ui_sounds = enabled;
+                prefs_changed = true;
+                cue = if enabled {
+                    UiFeedbackCue::ToggleOn
+                } else {
+                    UiFeedbackCue::ToggleOff
+                };
             }
             GlobalSettingsAction::SetGlanceSensitivity(s) => {
                 self.prefs.glance_sensitivity = s;
@@ -2667,6 +2861,11 @@ impl OverlayManager {
             GlobalSettingsAction::ToggleWristPosLocked => {
                 self.prefs.wrist_pos_locked = !self.prefs.wrist_pos_locked;
                 prefs_changed = true;
+                cue = if self.prefs.wrist_pos_locked {
+                    UiFeedbackCue::ToggleOn
+                } else {
+                    UiFeedbackCue::ToggleOff
+                };
             }
             GlobalSettingsAction::ResetWristOffset => {
                 self.prefs.wrist_offset = DEFAULT_WRIST_OFFSET;
@@ -2687,8 +2886,22 @@ impl OverlayManager {
                 self.prefs.keyboard_auto_hide = v;
                 prefs_changed = true;
             }
-            GlobalSettingsAction::ToggleKeyboardNow => self.toggle_keyboard(head_pose),
-            GlobalSettingsAction::ToggleNumpadNow => self.toggle_numpad(head_pose),
+            GlobalSettingsAction::ToggleKeyboardNow => {
+                self.toggle_keyboard(head_pose);
+                cue = if self.keyboard_open {
+                    UiFeedbackCue::ToggleOn
+                } else {
+                    UiFeedbackCue::ToggleOff
+                };
+            }
+            GlobalSettingsAction::ToggleNumpadNow => {
+                self.toggle_numpad(head_pose);
+                cue = if self.numpad_open {
+                    UiFeedbackCue::ToggleOn
+                } else {
+                    UiFeedbackCue::ToggleOff
+                };
+            }
             GlobalSettingsAction::SetNotificationsEnabled(e) => {
                 self.prefs.notifications_enabled = e;
                 prefs_changed = true;
@@ -2709,11 +2922,24 @@ impl OverlayManager {
                     "Test Notification",
                     "Toast placement and motion preview",
                 );
+                cue = UiFeedbackCue::Notification;
             }
-            GlobalSettingsAction::SaveLayoutSlot(slot) => self.save_layout_slot(slot, now),
-            GlobalSettingsAction::LoadLayoutSlot(slot) => self.load_layout_slot(slot, now),
-            GlobalSettingsAction::ClearLayoutSlot(slot) => self.clear_layout_slot(slot, now),
-            GlobalSettingsAction::Close => self.global_settings_open = false,
+            GlobalSettingsAction::SaveLayoutSlot(slot) => {
+                self.save_layout_slot(slot, now);
+                cue = UiFeedbackCue::Confirm;
+            }
+            GlobalSettingsAction::LoadLayoutSlot(slot) => {
+                self.load_layout_slot(slot, now);
+                cue = UiFeedbackCue::Confirm;
+            }
+            GlobalSettingsAction::ClearLayoutSlot(slot) => {
+                self.clear_layout_slot(slot, now);
+                cue = UiFeedbackCue::Close;
+            }
+            GlobalSettingsAction::Close => {
+                self.global_settings_open = false;
+                cue = UiFeedbackCue::Close;
+            }
             GlobalSettingsAction::DragSlider(_) => {}
         }
         if prefs_changed {
@@ -2722,22 +2948,27 @@ impl OverlayManager {
         if host_shared_changed {
             self.sync_shared_host_config();
         }
+        cue
     }
 
-    fn execute_picker_action(&mut self, action: PickerAction, _head_pose: Pose) {
+    fn execute_picker_action(&mut self, action: PickerAction, _head_pose: Pose) -> UiFeedbackCue {
         match action {
             PickerAction::Refresh => {
                 self.pending_packets
                     .push(OverlayClientPacket::RequestSources);
+                UiFeedbackCue::Click
             }
             PickerAction::PrevPage => {
                 self.picker_page = self.picker_page.saturating_sub(1);
+                UiFeedbackCue::Click
             }
             PickerAction::NextPage => {
                 self.picker_page = self.picker_page.saturating_add(1);
+                UiFeedbackCue::Click
             }
             PickerAction::Close => {
                 self.picker_panel = None;
+                UiFeedbackCue::Close
             }
             PickerAction::SelectSource(source_id) => {
                 if let Some(panel_id) = self.picker_panel.take()
@@ -2746,11 +2977,12 @@ impl OverlayManager {
                     p.source_id = source_id;
                     self.sync_active_tiles();
                 }
+                UiFeedbackCue::Confirm
             }
         }
     }
 
-    fn execute_keyboard_action(&mut self, action: KeyboardAction, head_pose: Pose) {
+    fn execute_keyboard_action(&mut self, action: KeyboardAction, head_pose: Pose) -> UiFeedbackCue {
         match action {
             KeyboardAction::VirtualKey(vk) => {
                 if self.kb_ctrl {
@@ -2810,6 +3042,7 @@ impl OverlayManager {
                         }));
                     self.kb_ctrl = false;
                 }
+                UiFeedbackCue::KeyPress
             }
             KeyboardAction::ShortcutCopy => {
                 for (vk, pressed) in [
@@ -2824,6 +3057,7 @@ impl OverlayManager {
                             pressed,
                         }));
                 }
+                UiFeedbackCue::KeyPress
             }
             KeyboardAction::ShortcutPaste => {
                 for (vk, pressed) in [
@@ -2838,20 +3072,60 @@ impl OverlayManager {
                             pressed,
                         }));
                 }
+                UiFeedbackCue::KeyPress
             }
-            KeyboardAction::ToggleShift => self.kb_shift = !self.kb_shift,
-            KeyboardAction::ToggleCtrl => self.kb_ctrl = !self.kb_ctrl,
-            KeyboardAction::ToggleAlt => self.kb_alt = !self.kb_alt,
-            KeyboardAction::ToggleNumpad => self.toggle_numpad(head_pose),
+            KeyboardAction::ToggleShift => {
+                self.kb_shift = !self.kb_shift;
+                if self.kb_shift {
+                    UiFeedbackCue::ToggleOn
+                } else {
+                    UiFeedbackCue::ToggleOff
+                }
+            }
+            KeyboardAction::ToggleCtrl => {
+                self.kb_ctrl = !self.kb_ctrl;
+                if self.kb_ctrl {
+                    UiFeedbackCue::ToggleOn
+                } else {
+                    UiFeedbackCue::ToggleOff
+                }
+            }
+            KeyboardAction::ToggleAlt => {
+                self.kb_alt = !self.kb_alt;
+                if self.kb_alt {
+                    UiFeedbackCue::ToggleOn
+                } else {
+                    UiFeedbackCue::ToggleOff
+                }
+            }
+            KeyboardAction::ToggleNumpad => {
+                self.toggle_numpad(head_pose);
+                if self.numpad_open {
+                    UiFeedbackCue::ToggleOn
+                } else {
+                    UiFeedbackCue::ToggleOff
+                }
+            }
             KeyboardAction::ToggleVoice => {
                 self.pending_packets.push(OverlayClientPacket::VoiceToggle);
+                UiFeedbackCue::Click
             }
-            KeyboardAction::ToggleMoveLock => self.keyboard_move_locked = !self.keyboard_move_locked,
-            KeyboardAction::Close => self.keyboard_open = false,
+            KeyboardAction::ToggleMoveLock => {
+                self.keyboard_move_locked = !self.keyboard_move_locked;
+                if self.keyboard_move_locked {
+                    UiFeedbackCue::ToggleOn
+                } else {
+                    UiFeedbackCue::ToggleOff
+                }
+            }
+            KeyboardAction::Close => {
+                self.keyboard_open = false;
+                UiFeedbackCue::Close
+            }
         }
     }
 
-    fn execute_numpad_action(&mut self, action: NumpadAction) {
+    fn execute_numpad_action(&mut self, action: NumpadAction) -> UiFeedbackCue {
         match action {
             NumpadAction::VirtualKey(vk) => {
                 self.pending_packets
@@ -2864,9 +3138,20 @@ impl OverlayManager {
                         vk,
                         pressed: false,
                     }));
+                UiFeedbackCue::KeyPress
             }
-            NumpadAction::ToggleMoveLock => self.numpad_move_locked = !self.numpad_move_locked,
-            NumpadAction::Close => self.numpad_open = false,
+            NumpadAction::ToggleMoveLock => {
+                self.numpad_move_locked = !self.numpad_move_locked;
+                if self.numpad_move_locked {
+                    UiFeedbackCue::ToggleOn
+                } else {
+                    UiFeedbackCue::ToggleOff
+                }
+            }
+            NumpadAction::Close => {
+                self.numpad_open = false;
+                UiFeedbackCue::Close
+            }
         }
     }
 
@@ -3478,6 +3763,8 @@ impl OverlayManager {
                 self.prefs.dominant_hand as u64,
                 self.prefs.right_click_mode as u64,
                 self.prefs.reduced_motion as u64,
+                self.prefs.ui_haptics as u64,
+                self.prefs.ui_sounds as u64,
                 (self.prefs.pointer_smoothing * 100.0) as u64,
                 (self.prefs.scroll_speed * 100.0) as u64,
                 self.prefs.glance_sensitivity as u64,
@@ -4146,6 +4433,7 @@ mod tests {
         mgr.handle_ui_interaction(
             Instant::now(),
             1,
+            HandSide::Right,
             UiSurfaceKind::WristWatch,
             add_uv,
             true,
@@ -4724,5 +5012,140 @@ mod tests {
             |_| None,
         );
         assert_eq!(mgr.picker_panel, None, "Trigger in empty space should dismiss SourcePicker");
+    }
+
+    #[test]
+    fn ui_feedback_emits_for_hover_click_slider_detents_grab_and_respects_prefs() {
+        use crate::feedback::UiSoundKind;
+
+        let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
+        mgr.prefs.reduced_motion = true;
+        mgr.prefs.pointer_smoothing = 0.0;
+        let head = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(0.0, 1.6, 0.0),
+        };
+        let src = CaptureSourceId::Monitor {
+            index: 0,
+            device_name: "DISPLAY1".into(),
+        };
+        mgr.handle_server_packet(
+            OverlayServerPacket::AvailableSources(vec![CaptureSourceInfo {
+                id: src,
+                title: "Display 1".into(),
+                resolution: UVec2::new(1920, 1080),
+                is_primary: true,
+            }]),
+            head,
+        );
+
+        let aim_at = |target: Vec3| Pose {
+            position: head.position,
+            orientation: Quat::from_rotation_arc(
+                -Vec3::Z,
+                (target - head.position).normalize(),
+            ),
+        };
+
+        // 1. Toggle overlay ON -> OverlayShow haptic only
+        mgr.toggle_visibility(head);
+        let fb = mgr.take_feedback();
+        assert_eq!(fb.len(), 1);
+        assert_eq!(fb[0].haptic.unwrap().hand, HandSide::Left);
+        assert!(fb[0].sound.is_none());
+
+        // 2. Hovering a toolbar button emits Hover haptic once, not every frame while staying on it
+        let tb = mgr.toolbar_pose_for_focused(head, None, None).unwrap();
+        let tb_btns = mgr.ui_buttons(UiSurfaceKind::Toolbar);
+        let gear_btn = tb_btns
+            .iter()
+            .find(|b| b.icon.as_deref() == Some("Gear"))
+            .unwrap();
+        let gear_uv = Vec2::new(
+            (gear_btn.rect_uv[0] + gear_btn.rect_uv[2]) * 0.5,
+            (gear_btn.rect_uv[1] + gear_btn.rect_uv[3]) * 0.5,
+        );
+        let gear_world = tb.pose.position
+            + tb.pose.orientation
+                * Vec3::new((gear_uv.x - 0.5) * tb.size.x, (0.5 - gear_uv.y) * tb.size.y, 0.0);
+
+        let t0 = Instant::now();
+        let hover_hand = HandOverlayInput {
+            aim_pose: Some(aim_at(gear_world)),
+            ..Default::default()
+        };
+        mgr.update_interaction(t0, head, [HandOverlayInput::default(), hover_hand], vec![], |_| None);
+        let fb_hover = mgr.take_feedback();
+        assert_eq!(fb_hover.len(), 1);
+        assert_eq!(fb_hover[0].haptic.unwrap().hand, HandSide::Right);
+        assert!(fb_hover[0].sound.is_none());
+
+        // Staying on the same button does not re-emit hover
+        mgr.update_interaction(
+            t0 + Duration::from_millis(50),
+            head,
+            [HandOverlayInput::default(), hover_hand],
+            vec![],
+            |_| None,
+        );
+        assert!(mgr.take_feedback().is_empty());
+
+        // 3. Clicking Gear opens PanelSettings with haptic only
+        let click_hand = HandOverlayInput {
+            aim_pose: Some(aim_at(gear_world)),
+            primary_click: true,
+            ..Default::default()
+        };
+        mgr.update_interaction(
+            t0 + Duration::from_millis(60),
+            head,
+            [HandOverlayInput::default(), click_hand],
+            vec![],
+            |_| None,
+        );
+        let fb_click = mgr.take_feedback();
+        assert_eq!(fb_click.len(), 1);
+        assert_eq!(fb_click[0].haptic.unwrap().hand, HandSide::Right);
+        assert!(fb_click[0].sound.is_none());
+
+        // 4. Slider emits haptic only when crossing a detent step
+        let target = ActiveSliderTarget::Global(GlobalSliderKind::ScrollSpeed);
+        mgr.apply_active_slider(1, HandSide::Right, target, 0.20, true);
+        assert_eq!(mgr.take_feedback().len(), 1);
+        mgr.apply_active_slider(1, HandSide::Right, target, 0.21, false);
+        assert!(mgr.take_feedback().is_empty(), "tiny move within same detent should stay silent");
+        mgr.apply_active_slider(1, HandSide::Right, target, 0.30, false);
+        let fb_tick = mgr.take_feedback();
+        assert_eq!(fb_tick.len(), 1);
+        assert_eq!(fb_tick[0].haptic.unwrap().hand, HandSide::Right);
+        assert!(fb_tick[0].sound.is_none());
+
+        // 5. Keyboard KeyPress emits both haptic and KeyPress sound
+        let cue = mgr.execute_keyboard_action(KeyboardAction::VirtualKey(0x41), head);
+        mgr.emit_feedback(cue, Some(HandSide::Right));
+        let fb_key = mgr.take_feedback();
+        assert_eq!(fb_key.len(), 1);
+        assert_eq!(fb_key[0].haptic.unwrap().hand, HandSide::Right);
+        assert_eq!(fb_key[0].sound.unwrap().kind, UiSoundKind::KeyPress);
+
+        // 6. Notification emits neither haptics nor sound
+        mgr.handle_server_packet(
+            OverlayServerPacket::Notification(HostNotification {
+                id: 42,
+                app_name: "Test".into(),
+                title: "Ping".into(),
+                body: "Hello".into(),
+            }),
+            head,
+        );
+        assert!(mgr.take_feedback().is_empty());
+
+        // 7. Disabling haptics/sounds suppresses respective outputs
+        mgr.prefs.ui_haptics = false;
+        mgr.prefs.ui_sounds = false;
+        mgr.toggle_visibility(head);
+        let cue = mgr.execute_keyboard_action(KeyboardAction::VirtualKey(0x41), head);
+        mgr.emit_feedback(cue, Some(HandSide::Right));
+        assert!(mgr.take_feedback().is_empty());
     }
 }

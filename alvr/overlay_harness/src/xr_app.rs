@@ -13,8 +13,9 @@ use alvr_common::{
     info,
 };
 use alvr_overlay_client::{
-    CYLINDER_MAX_ANGLE_RAD, CYLINDER_MIN_ANGLE_RAD, HandOverlayInput, OrderedOverlayLayer,
-    SurfaceUpload, UiSurfaceKind, cylinder_layer_pose, cylinder_radius, laser, sort_overlay_layers,
+    CYLINDER_MAX_ANGLE_RAD, CYLINDER_MIN_ANGLE_RAD, HandOverlayInput, HapticPulse,
+    OrderedOverlayLayer, SurfaceUpload, UiSurfaceKind, cylinder_layer_pose, cylinder_radius, laser,
+    sort_overlay_layers,
 };
 use alvr_overlay_protocol::OverlayShape;
 use openxr as xr;
@@ -164,6 +165,7 @@ struct Input {
     primary: xr::Action<bool>, // X / A click
     primary_touch: xr::Action<bool>,
     secondary: xr::Action<bool>, // Y / B click
+    haptic: xr::Action<xr::Haptic>,
     hands: [xr::Path; 2],
     aim_spaces: [xr::Space; 2],
     grip_spaces: [xr::Space; 2],
@@ -185,6 +187,7 @@ impl Input {
         let primary = set.create_action::<bool>("primary", "X/A", &hands)?;
         let primary_touch = set.create_action::<bool>("primary_touch", "X/A touch", &hands)?;
         let secondary = set.create_action::<bool>("secondary", "Y/B", &hands)?;
+        let haptic = set.create_action::<xr::Haptic>("haptic", "Haptic", &hands)?;
 
         let p = |path: &str| instance.string_to_path(path);
         let mut bindings = vec![];
@@ -205,6 +208,7 @@ impl Input {
                 xr::Binding::new(&primary, p(&format!("{base}/{primary_btn}/click"))?),
                 xr::Binding::new(&primary_touch, p(&format!("{base}/{primary_btn}/touch"))?),
                 xr::Binding::new(&secondary, p(&format!("{base}/{secondary_btn}/click"))?),
+                xr::Binding::new(&haptic, p(&format!("/user/hand/{side}/output/haptic"))?),
             ]);
         }
         instance.suggest_interaction_profile_bindings(
@@ -227,8 +231,20 @@ impl Input {
             primary,
             primary_touch,
             secondary,
+            haptic,
             hands,
         })
+    }
+
+    fn apply_haptic(&self, session: &xr::Session<xr::D3D11>, pulse: HapticPulse) {
+        let _ = self.haptic.apply_feedback(
+            session,
+            self.hands[pulse.hand as usize],
+            &xr::HapticVibration::new()
+                .amplitude(pulse.amplitude.clamp(0.0, 1.0))
+                .frequency(pulse.frequency_hz.max(0.0))
+                .duration(xr::Duration::from_nanos(pulse.duration.as_nanos() as _)),
+        );
     }
 
     fn poll(
@@ -507,7 +523,12 @@ pub fn run(options: Options, quit: Arc<AtomicBool>) -> Result<()> {
         let hands = input.poll(&session, &stage, time)?;
 
         let mut h = harness.borrow_mut();
-        h.update_input(Instant::now(), head, hands);
+        let feedback = h.update_input(Instant::now(), head, hands);
+        for ev in feedback {
+            if let Some(pulse) = ev.haptic {
+                input.apply_haptic(&session, pulse);
+            }
+        }
         let (panels, surfaces) = h.update_frame();
 
         if let Some(canvas) = h.take_atlas() {
