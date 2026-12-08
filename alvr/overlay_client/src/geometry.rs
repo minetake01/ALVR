@@ -86,6 +86,60 @@ pub fn cylinder_radius(width_meters: f32, central_angle: f32) -> f32 {
     (width_meters.max(0.1) / angle).max(0.25)
 }
 
+/// Computes the maximum forward (`+Z`) protrusion (sagitta) of a cylindrical panel within
+/// `[-surface_width_meters / 2, +surface_width_meters / 2]` horizontally around the panel center.
+pub fn cylinder_sagitta(
+    panel_width_meters: f32,
+    central_angle: f32,
+    surface_width_meters: f32,
+) -> f32 {
+    let angle = central_angle.clamp(CYLINDER_MIN_ANGLE_RAD, CYLINDER_MAX_ANGLE_RAD);
+    let radius = cylinder_radius(panel_width_meters, angle);
+    let half_angle = angle * 0.5;
+    let max_x = radius * half_angle.sin();
+    let x = (surface_width_meters.max(0.0) * 0.5).min(max_x);
+    radius - (radius * radius - x * x).max(0.0).sqrt()
+}
+
+/// Intersects `ray` with the unbounded plane of a quad centered at `panel_pose` (local XY plane).
+/// Returns `(distance, unclamped_uv, clamped_world_point)` where `clamped_world_point` stays within
+/// the quad bounds for clean laser visuals during slider drags.
+pub fn intersect_ray_quad_plane(
+    ray: Ray,
+    panel_pose: Pose,
+    size_meters: Vec2,
+) -> Option<HitResult> {
+    let inv_rot = panel_pose.orientation.inverse();
+    let local_origin = inv_rot * (ray.origin - panel_pose.position);
+    let local_dir = inv_rot * ray.dir;
+
+    if local_dir.z.abs() < 1e-5 {
+        return None;
+    }
+
+    let t = -local_origin.z / local_dir.z;
+    if t <= 0.02 || t > 15.0 {
+        return None;
+    }
+
+    let hit_local = local_origin + local_dir * t;
+    let half_w = size_meters.x * 0.5;
+    let half_h = size_meters.y * 0.5;
+    let clamped_local = Vec3::new(
+        hit_local.x.clamp(-half_w, half_w),
+        hit_local.y.clamp(-half_h, half_h),
+        0.0,
+    );
+    let u = (hit_local.x / size_meters.x) + 0.5;
+    let v = 0.5 - (hit_local.y / size_meters.y);
+
+    Some(HitResult {
+        distance: t,
+        uv: Vec2::new(u, v),
+        world_point: panel_pose.position + panel_pose.orientation * clamped_local,
+    })
+}
+
 /// Intersects `ray` with a flat quad centered at `panel_pose` (local XY plane, facing `+Z`).
 pub fn intersect_ray_quad(ray: Ray, panel_pose: Pose, size_meters: Vec2) -> Option<HitResult> {
     let inv_rot = panel_pose.orientation.inverse();

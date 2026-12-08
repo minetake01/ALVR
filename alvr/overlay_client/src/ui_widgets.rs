@@ -213,11 +213,15 @@ impl<A: Clone> UiButton<A> {
     }
 
     pub fn slider_fraction_from_uv(&self, uv: Vec2) -> f32 {
-        let pad = (self.rect_uv[2] - self.rect_uv[0]) * 0.04;
-        let x0 = self.rect_uv[0] + pad;
-        let x1 = (self.rect_uv[2] - pad).max(x0 + 1e-4);
-        ((uv.x - x0) / (x1 - x0)).clamp(0.0, 1.0)
+        slider_fraction_from_rect(self.rect_uv, uv)
     }
+}
+
+pub fn slider_fraction_from_rect(rect_uv: [f32; 4], uv: Vec2) -> f32 {
+    let pad = (rect_uv[2] - rect_uv[0]) * 0.04;
+    let x0 = rect_uv[0] + pad;
+    let x1 = (rect_uv[2] - pad).max(x0 + 1e-4);
+    ((uv.x - x0) / (x1 - x0)).clamp(0.0, 1.0)
 }
 
 /// Client-only ergonomic flags layered on top of `OverlayPanelConfig`.
