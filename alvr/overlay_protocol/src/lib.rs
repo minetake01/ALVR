@@ -378,6 +378,10 @@ pub enum VoiceStatus {
     Error(String),
 }
 
+/// Default local offset (meters) of the wrist watch relative to the host wrist grip pose
+/// (right-handed reference: left wrist; X is mirrored when left-handed).
+pub const DEFAULT_WRIST_OFFSET: [f32; 3] = [-0.012, 0.082, 0.058];
+
 /// Unified overlay configuration shared across ALVR Dashboard, PC Overlay Server, and VR Client.
 ///
 /// Stored on PC in `<config_dir>/overlay_host_config.json` and mirrored to the VR headset so
@@ -392,6 +396,10 @@ pub struct OverlayHostConfig {
     pub scroll_speed: f32,
     pub glance_sensitivity: GlanceSensitivity,
     pub wrist_scale: f32,
+    /// Local offset (meters) of the wrist watch from the host wrist grip pose (right-handed X).
+    pub wrist_offset: [f32; 3],
+    /// Prevents accidentally grabbing and moving the wrist watch once positioned.
+    pub wrist_pos_locked: bool,
     pub default_curved: bool,
     pub default_width_m: f32,
     pub max_fps: u32,
@@ -439,6 +447,8 @@ impl OverlayHostConfig {
             scroll_speed: 0.28,
             glance_sensitivity: GlanceSensitivity::Normal,
             wrist_scale: 1.0,
+            wrist_offset: DEFAULT_WRIST_OFFSET,
+            wrist_pos_locked: false,
             default_curved: supports_cylinder,
             default_width_m: 1.35,
             max_fps: default_max_fps.clamp(30, 60),

@@ -244,6 +244,8 @@ pub enum GlobalSettingsAction {
     SetGlanceSensitivity(GlanceSensitivity),
     SetDefaultCurved(bool),
     SetMaxFps(u32),
+    ToggleWristPosLocked,
+    ResetWristOffset,
     SetKeyboardMode(KeyboardMode),
     SetKeyboardLayout(KeyboardLayout),
     SetKeyboardAutoHide(bool),
@@ -2609,6 +2611,34 @@ pub fn build_global_settings_buttons(
                     slider_value: Some(width_frac),
                     action: GlobalSettingsAction::DragSlider(GlobalSliderKind::DefaultWidth),
                 },
+                UiButton {
+                    rect_uv: [0.525, 0.855, 0.790, 0.955],
+                    extra_rect_uv: None,
+                    label: if prefs.wrist_pos_locked {
+                        "Watch Locked".into()
+                    } else {
+                        "Lock Watch Pos".into()
+                    },
+                    value_text: None,
+                    icon: Some(if prefs.wrist_pos_locked {
+                        IconKind::Lock
+                    } else {
+                        IconKind::Unlock
+                    }),
+                    style: if prefs.wrist_pos_locked {
+                        ButtonStyle::Active
+                    } else {
+                        ButtonStyle::Subtle
+                    },
+                    slider_value: None,
+                    action: GlobalSettingsAction::ToggleWristPosLocked,
+                },
+                UiButton::simple(
+                    [0.802, 0.855, 0.965, 0.955],
+                    "Reset Pos",
+                    ButtonStyle::Subtle,
+                    GlobalSettingsAction::ResetWristOffset,
+                ),
             ]);
         }
         SettingsTab::Keyboard => {
@@ -2797,18 +2827,6 @@ pub fn render_global_settings(
             canvas.draw_text_weighted("WRIST GLANCE ANGLE", 0.038 * w, 0.302 * h, 240.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
             canvas.draw_text_weighted("DEFAULT PANEL SHAPE", 0.038 * w, 0.512 * h, 240.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
             canvas.draw_text_weighted("OVERLAY STREAM MAX FPS", 0.038 * w, 0.722 * h, 260.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
-            canvas.fill_rounded_rect(0.525 * w, 0.865 * h, 0.44 * w, 0.095 * h, 10.0, Rgba::CARD_BG);
-            canvas.draw_text_in_rect(
-                "Zero GPU/VPU load when overlays hidden",
-                0.53 * w,
-                0.865 * h,
-                0.43 * w,
-                0.095 * h,
-                13.0,
-                FontWeight::Regular,
-                Rgba::TEXT_MUTED,
-                true,
-            );
         }
         SettingsTab::Keyboard => {
             canvas.draw_text_weighted("FORM FACTOR", 0.038 * w, 0.302 * h, 240.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);

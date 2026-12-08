@@ -30,9 +30,9 @@ use alvr_common::{
     glam::{Quat, UVec2, Vec2, Vec3},
 };
 use alvr_overlay_protocol::{
-    AtlasLayout, AtlasRect, CaptureSourceId, CaptureSourceInfo, HostNotification, HostSystemStatus,
-    MouseButton, OverlayAnchor, OverlayClientPacket, OverlayId, OverlayKeyEvent,
-    OverlayPanelConfig, OverlayPointerEvent, OverlayServerPacket, OverlayShape,
+    AtlasLayout, AtlasRect, CaptureSourceId, CaptureSourceInfo, DEFAULT_WRIST_OFFSET,
+    HostNotification, HostSystemStatus, MouseButton, OverlayAnchor, OverlayClientPacket, OverlayId,
+    OverlayKeyEvent, OverlayPanelConfig, OverlayPointerEvent, OverlayServerPacket, OverlayShape,
     StreamMetricsSnapshot,
 };
 use alvr_packets::ButtonEntry;
@@ -287,6 +287,7 @@ pub struct LaserVisual {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GrabTarget {
     Panel(OverlayId),
+    WristWatch,
     Keyboard,
     Numpad,
     SourcePicker,
@@ -923,11 +924,12 @@ impl OverlayManager {
         right_wrist: Option<Pose>,
     ) -> Option<Pose> {
         let wrist = self.watch_host_wrist(left_wrist, right_wrist)?;
+        let [ox, oy, oz] = self.prefs.wrist_offset;
         let x_side = match self.prefs.dominant_hand {
-            DominantHand::Right => -0.012,
-            DominantHand::Left => 0.012,
+            DominantHand::Right => ox,
+            DominantHand::Left => -ox,
         };
-        let pos = wrist.position + wrist.orientation * Vec3::new(x_side, 0.056, 0.010);
+        let pos = wrist.position + wrist.orientation * Vec3::new(x_side, oy, oz);
         Some(Pose {
             orientation: face_viewer_horizon_level(pos, head_pose.position),
             position: pos,
@@ -1125,10 +1127,39 @@ impl OverlayManager {
             {
                 let ray = Ray::from_openxr_pose(aim_pose);
                 if hand.stick.y.abs() > 0.25 {
-                    grab.distance = (grab.distance + hand.stick.y * 0.02).clamp(0.45, 3.5);
+                    let (min_d, max_d) = if matches!(grab.target, GrabTarget::WristWatch) {
+                        (0.10, 1.2)
+                    } else {
+                        (0.45, 3.5)
+                    };
+                    grab.distance = (grab.distance + hand.stick.y * 0.02).clamp(min_d, max_d);
                 }
 
                 match grab.target {
+                    GrabTarget::WristWatch => {
+                        let host_wrist = match self.prefs.dominant_hand {
+                            DominantHand::Right => left_wrist,
+                            DominantHand::Left => right_wrist,
+                        };
+                        if let Some(wrist) = host_wrist {
+                            let new_pos =
+                                ray.origin + ray.dir * grab.distance + grab.offset_in_world;
+                            let local = wrist.orientation.inverse() * (new_pos - wrist.position);
+                            let lx = local.x.clamp(-0.18, 0.18);
+                            let ly = local.y.clamp(-0.10, 0.22);
+                            let lz = local.z.clamp(-0.10, 0.20);
+                            let stored_x = match self.prefs.dominant_hand {
+                                DominantHand::Right => lx,
+                                DominantHand::Left => -lx,
+                            };
+                            self.prefs.wrist_offset = [stored_x, ly, lz];
+                            let until = now + WRIST_INTERACT_GRACE;
+                            self.wrist_visible_until = Some(
+                                self.wrist_visible_until
+                                    .map_or(until, |prev| prev.max(until)),
+                            );
+                        }
+                    }
                     GrabTarget::Panel(overlay_id) => {
                         if let Some(panel) = self.panels.iter_mut().find(|p| p.id == overlay_id) {
                             // Mode A: Single-Handed Grip + Trigger forward/back scale!
@@ -1233,7 +1264,11 @@ impl OverlayManager {
                     }
                 }
             } else {
+                let ended_watch_grab = matches!(grab.target, GrabTarget::WristWatch);
                 self.grab = None;
+                if ended_watch_grab {
+                    self.sync_prefs_to_host();
+                }
             }
         }
 
@@ -1413,6 +1448,11 @@ impl OverlayManager {
                     // Grabbable floating UI panels
                     if hand.grab_held && self.grab.is_none() {
                         let new_grab = match kind {
+                            UiSurfaceKind::WristWatch if !self.prefs.wrist_pos_locked => {
+                                wrist_pose.map(|wp| {
+                                    (GrabTarget::WristWatch, wp.position, watch_size.x)
+                                })
+                            }
                             UiSurfaceKind::Keyboard if !self.keyboard_move_locked => {
                                 Some((GrabTarget::Keyboard, self.keyboard_pose.position, kb_size.x))
                             }
@@ -2115,6 +2155,12 @@ impl OverlayManager {
                 if self.streaming_active {
                     self.sync_active_tiles();
                 }
+            }
+            GlobalSettingsAction::ToggleWristPosLocked => {
+                self.prefs.wrist_pos_locked = !self.prefs.wrist_pos_locked;
+            }
+            GlobalSettingsAction::ResetWristOffset => {
+                self.prefs.wrist_offset = DEFAULT_WRIST_OFFSET;
             }
             GlobalSettingsAction::SetKeyboardMode(mode) => {
                 self.prefs.keyboard_mode = mode;
@@ -2865,6 +2911,7 @@ impl OverlayManager {
                 (self.prefs.scroll_speed * 100.0) as u64,
                 self.prefs.glance_sensitivity as u64,
                 (self.prefs.wrist_scale * 100.0) as u64,
+                self.prefs.wrist_pos_locked as u64,
                 self.prefs.default_curved as u64,
                 (self.prefs.default_width_m * 100.0) as u64,
                 self.prefs.max_fps as u64,
