@@ -11,8 +11,11 @@ pub const DEFAULT_TILE_PADDING: u32 = 16;
 /// Hardware codecs (NVENC, MediaCodec) require macroblock-aligned dimensions.
 const ENCODER_ALIGNMENT: u32 = 16;
 
+/// Minimum encoded atlas dimension (NVENC HEVC rejects surfaces below ~144px).
+const MIN_ENCODER_DIM: u32 = 160;
+
 fn align_up(value: u32, alignment: u32) -> u32 {
-    value.div_ceil(alignment) * alignment
+    value.div_ceil(alignment).saturating_mul(alignment)
 }
 
 fn align_down(value: u32, alignment: u32) -> u32 {
@@ -54,11 +57,13 @@ impl AtlasPacker {
         }
         let max_w = align_down(max_atlas_resolution.x, ENCODER_ALIGNMENT);
         let max_h = align_down(max_atlas_resolution.y, ENCODER_ALIGNMENT);
-        if max_w < 64 || max_h < 64 {
+        if max_w < MIN_ENCODER_DIM || max_h < MIN_ENCODER_DIM {
             bail!(
-                "max_atlas_resolution {}x{} is too small",
+                "max_atlas_resolution {}x{} is too small (minimum {}x{})",
                 max_atlas_resolution.x,
-                max_atlas_resolution.y
+                max_atlas_resolution.y,
+                MIN_ENCODER_DIM,
+                MIN_ENCODER_DIM
             );
         }
 
@@ -77,8 +82,12 @@ impl AtlasPacker {
             );
             let tile_w = ((res.x as f32 * scale).floor() as u32).max(16);
             let tile_h = ((res.y as f32 * scale).floor() as u32).max(16);
-            let atlas_w = align_up(tile_w, ENCODER_ALIGNMENT).min(max_w);
-            let atlas_h = align_up(tile_h, ENCODER_ALIGNMENT).min(max_h);
+            let atlas_w = align_up(tile_w, ENCODER_ALIGNMENT)
+                .max(MIN_ENCODER_DIM)
+                .min(max_w);
+            let atlas_h = align_up(tile_h, ENCODER_ALIGNMENT)
+                .max(MIN_ENCODER_DIM)
+                .min(max_h);
 
             let version = self.next_version;
             self.next_version += 1;
@@ -108,9 +117,9 @@ impl AtlasPacker {
 
         for cols in 1..=count {
             let rows = count.div_ceil(cols);
-            let avail_w = max_w.saturating_sub(self.padding * (cols - 1));
-            let avail_h = max_h.saturating_sub(self.padding * (rows - 1));
-            if avail_w < cols * 32 || avail_h < rows * 32 {
+            let avail_w = max_w.saturating_sub(self.padding.saturating_mul(cols - 1));
+            let avail_h = max_h.saturating_sub(self.padding.saturating_mul(rows - 1));
+            if avail_w < cols.saturating_mul(32) || avail_h < rows.saturating_mul(32) {
                 continue;
             }
             let cell_w = avail_w / cols;
@@ -172,8 +181,12 @@ impl AtlasPacker {
             });
         }
 
-        let atlas_w = align_up(used_w, ENCODER_ALIGNMENT).min(max_w);
-        let atlas_h = align_up(used_h, ENCODER_ALIGNMENT).min(max_h);
+        let atlas_w = align_up(used_w, ENCODER_ALIGNMENT)
+            .max(MIN_ENCODER_DIM)
+            .min(max_w);
+        let atlas_h = align_up(used_h, ENCODER_ALIGNMENT)
+            .max(MIN_ENCODER_DIM)
+            .min(max_h);
 
         let version = self.next_version;
         self.next_version += 1;
@@ -351,5 +364,27 @@ mod tests {
             pacer.should_encode(t0 + Duration::from_millis(40)),
             Some(true)
         );
+    }
+
+    #[test]
+    fn narrow_or_small_window_atlas_meets_encoder_minimum_dimensions() {
+        let mut packer = AtlasPacker::default();
+        let layout = packer
+            .pack(
+                &[(
+                    OverlayId(1),
+                    CaptureSourceId::Window { hwnd: 42 },
+                    UVec2::new(2000, 120),
+                )],
+                UVec2::new(2560, 1440),
+            )
+            .unwrap();
+
+        assert!(layout.atlas_resolution.x >= MIN_ENCODER_DIM);
+        assert!(layout.atlas_resolution.y >= MIN_ENCODER_DIM);
+        assert_eq!(layout.atlas_resolution.x % ENCODER_ALIGNMENT, 0);
+        assert_eq!(layout.atlas_resolution.y % ENCODER_ALIGNMENT, 0);
+        assert!(layout.tiles[0].atlas_rect.width <= layout.atlas_resolution.x);
+        assert!(layout.tiles[0].atlas_rect.height <= layout.atlas_resolution.y);
     }
 }

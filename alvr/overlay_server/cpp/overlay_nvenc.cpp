@@ -17,6 +17,27 @@ struct OverlayNvencHandle {
     uint32_t codec = 0; // 0 = H264, 1 = HEVC
     uint32_t max_fps = 60;
     uint32_t bitrate_bps = 25'000'000;
+
+    ~OverlayNvencHandle() {
+        try {
+            if (encoder) {
+                std::vector<std::vector<uint8_t>> flush_packets;
+                encoder->EndEncode(flush_packets);
+                encoder->DestroyEncoder();
+                encoder.reset();
+            }
+        } catch (...) {
+            // Destructor path must not unwind across FFI boundary.
+        }
+        if (context) {
+            context->Release();
+            context = nullptr;
+        }
+        if (device) {
+            device->Release();
+            device = nullptr;
+        }
+    }
 };
 
 void write_error(char* err_buf, size_t err_buf_len, const std::string& msg) {
@@ -212,27 +233,6 @@ int32_t overlay_nvenc_encode(
 }
 
 void overlay_nvenc_destroy(OverlayNvencHandle* handle) {
-    if (!handle) {
-        return;
-    }
-    try {
-        if (handle->encoder) {
-            std::vector<std::vector<uint8_t>> flush_packets;
-            handle->encoder->EndEncode(flush_packets);
-            handle->encoder->DestroyEncoder();
-            handle->encoder.reset();
-        }
-    } catch (...) {
-        // Destructor path must not unwind across FFI boundary.
-    }
-    if (handle->context) {
-        handle->context->Release();
-        handle->context = nullptr;
-    }
-    if (handle->device) {
-        handle->device->Release();
-        handle->device = nullptr;
-    }
     delete handle;
 }
 

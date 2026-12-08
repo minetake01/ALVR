@@ -29,7 +29,7 @@ use windows::{
         },
         UI::WindowsAndMessaging::{
             EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-            GetWindowTextW, IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW,
+            GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, WS_EX_TOOLWINDOW,
         },
     },
     core::{BOOL, Interface, factory},
@@ -145,6 +145,14 @@ unsafe impl Send for ActiveWgcWindowTile {}
 
 impl ActiveWgcWindowTile {
     pub fn new(nv_device: &ID3D11Device, hwnd_raw: u64, atlas_rect: AtlasRect) -> Result<Self> {
+        let hwnd = HWND(hwnd_raw as usize as *mut _);
+        if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            return Err(anyhow!("Target window HWND 0x{hwnd_raw:X} is no longer valid"));
+        }
+        if unsafe { IsIconic(hwnd).as_bool() } {
+            return Err(anyhow!("Target window HWND 0x{hwnd_raw:X} is minimized"));
+        }
+
         unsafe {
             let _ = RoInitialize(RO_INIT_MULTITHREADED);
         }
@@ -156,9 +164,8 @@ impl ActiveWgcWindowTile {
 
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
             .context("Failed to acquire IGraphicsCaptureItemInterop")?;
-        let item: GraphicsCaptureItem =
-            unsafe { interop.CreateForWindow(HWND(hwnd_raw as usize as *mut _)) }
-                .with_context(|| format!("WGC CreateForWindow failed for HWND 0x{hwnd_raw:X}"))?;
+        let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd) }
+            .with_context(|| format!("WGC CreateForWindow failed for HWND 0x{hwnd_raw:X}"))?;
 
         let size = item.Size()?;
         if size.Width <= 0 || size.Height <= 0 {
@@ -215,13 +222,15 @@ impl ActiveWgcWindowTile {
             && (content_size.Width != self.last_size.Width
                 || content_size.Height != self.last_size.Height)
         {
+            self.frame_pool
+                .Recreate(
+                    &self.winrt_device,
+                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                    2,
+                    content_size,
+                )
+                .context("Direct3D11CaptureFramePool::Recreate failed")?;
             self.last_size = content_size;
-            let _ = self.frame_pool.Recreate(
-                &self.winrt_device,
-                DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                2,
-                content_size,
-            );
         }
 
         let surface = frame.Surface()?;
@@ -233,12 +242,20 @@ impl ActiveWgcWindowTile {
         if src_desc.Width == 0 || src_desc.Height == 0 {
             return Ok(false);
         }
+        if src_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+            return Err(anyhow!(
+                "Unexpected WGC surface format {:?} (expected B8G8R8A8_UNORM)",
+                src_desc.Format
+            ));
+        }
 
         let needs_alloc = match &self.nvidia_source_tex {
             Some(existing) => {
                 let mut d = D3D11_TEXTURE2D_DESC::default();
                 unsafe { existing.GetDesc(&mut d) };
-                d.Width != src_desc.Width || d.Height != src_desc.Height
+                d.Width != src_desc.Width
+                    || d.Height != src_desc.Height
+                    || d.Format != src_desc.Format
             }
             None => true,
         };

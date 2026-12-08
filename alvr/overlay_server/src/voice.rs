@@ -606,6 +606,16 @@ impl VoiceSessionController {
         }
     }
 
+    pub fn stop_recording(&mut self) {
+        self.recorder = None;
+    }
+
+    pub fn on_config_updated(&mut self, cfg: &OverlayHostConfig) {
+        if !cfg.voice_enabled {
+            self.stop_recording();
+        }
+    }
+
     pub fn is_busy(&self) -> bool {
         self.recorder.is_some()
             || self
@@ -669,7 +679,9 @@ impl VoiceSessionController {
                     on_status(VoiceStatus::Transcribing);
                     let flag = Arc::clone(&self.transcribing);
                     let lang = cfg.voice_language;
-                    thread::Builder::new()
+                    let on_status_err = Arc::clone(&on_status);
+                    let wav_cleanup = wav_path.clone();
+                    let spawn_res = thread::Builder::new()
                         .name("alvr-overlay-voice-stt".into())
                         .spawn(move || {
                             let res = transcribe_wav(&config_dir, model, lang, &wav_path);
@@ -686,8 +698,15 @@ impl VoiceSessionController {
                                     on_status(VoiceStatus::Error(format!("{e:#}")));
                                 }
                             }
-                        })
-                        .ok();
+                        });
+                    if let Err(e) = spawn_res {
+                        self.transcribing
+                            .store(false, std::sync::atomic::Ordering::Relaxed);
+                        let _ = fs::remove_file(&wav_cleanup);
+                        on_status_err(VoiceStatus::Error(format!(
+                            "Failed to spawn voice transcription thread: {e}"
+                        )));
+                    }
                 }
                 Err(e) => {
                     on_status(VoiceStatus::Error(format!("Audio capture failed: {e:#}")));

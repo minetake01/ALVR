@@ -23,6 +23,10 @@ pub trait CaptureBackend: Send {
     /// Reconfigures the active atlas layout (monitors/windows to composite into the single atlas).
     fn configure_atlas(&mut self, layout: &AtlasLayout) -> Result<()>;
 
+    /// Releases all active monitor/window capture sessions (used when clearing tiles or rolling back
+    /// after a failed pipeline reconfiguration).
+    fn clear_atlas(&mut self);
+
     /// Acquires newly updated frames for active sources and composites them into the atlas surface.
     /// Returns `true` if any tile changed since the previous call (dirty frame).
     fn acquire_and_composite(&mut self, timeout_ms: u32) -> Result<bool>;

@@ -119,7 +119,9 @@ impl Default for CursorState {
 
 struct ActiveMonitorTile {
     descriptor: MonitorDescriptor,
-    atlas_rect: AtlasRect,
+    /// One or more destination rects in the atlas (deduplicates DXGI `DuplicateOutput` when the
+    /// same monitor is assigned to multiple overlay panels).
+    atlas_rects: Vec<AtlasRect>,
     /// When the monitor is attached to a non-NVIDIA adapter (e.g., integrated AMD GPU on a
     /// hybrid system), we duplicate on that adapter's D3D11 device and stage into the NVIDIA atlas.
     capture_device: ID3D11Device,
@@ -133,6 +135,17 @@ struct ActiveMonitorTile {
     cross_adapter_staging: Option<ID3D11Texture2D>,
     cursor: CursorState,
     has_ever_acquired: bool,
+}
+
+/// Ensures `IDXGIOutputDuplication::ReleaseFrame` is always invoked even on early `?` returns.
+struct FrameReleaseGuard<'a>(&'a IDXGIOutputDuplication);
+
+impl Drop for FrameReleaseGuard<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.0.ReleaseFrame();
+        }
+    }
 }
 
 pub struct DxgiCaptureBackend {
@@ -301,12 +314,16 @@ impl DxgiCaptureBackend {
         desc: &MonitorDescriptor,
         device: &ID3D11Device,
     ) -> Result<IDXGIOutputDuplication> {
+        // DESKTOP_ALL_ACCESS (0x01FF): never downgrade the worker thread's desktop handle to
+        // read-only rights, because subsequent WGC CreateForWindow calls on this thread create
+        // internal CoreMessaging windows and FailFast (0xE0464645) without DESKTOP_CREATEWINDOW.
+        const DESKTOP_ALL_ACCESS: u32 = 0x01FF;
         unsafe {
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             if let Ok(desktop) = OpenInputDesktop(
                 windows::Win32::System::StationsAndDesktops::DESKTOP_CONTROL_FLAGS(0),
                 false,
-                DESKTOP_ACCESS_FLAGS(0x0001 | 0x0020), // DESKTOP_READOBJECTS | DESKTOP_SWITCHDESKTOP
+                DESKTOP_ACCESS_FLAGS(DESKTOP_ALL_ACCESS),
             ) {
                 let _ = SetThreadDesktop(desktop);
                 let _ = CloseDesktop(desktop);
@@ -331,61 +348,63 @@ impl DxgiCaptureBackend {
             return;
         };
 
-        let viewport = D3D11_VIEWPORT {
-            TopLeftX: tile.atlas_rect.x as f32,
-            TopLeftY: tile.atlas_rect.y as f32,
-            Width: tile.atlas_rect.width as f32,
-            Height: tile.atlas_rect.height as f32,
-            MinDepth: 0.0,
-            MaxDepth: 1.0,
-        };
+        for atlas_rect in &tile.atlas_rects {
+            let viewport = D3D11_VIEWPORT {
+                TopLeftX: atlas_rect.x as f32,
+                TopLeftY: atlas_rect.y as f32,
+                Width: atlas_rect.width as f32,
+                Height: atlas_rect.height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
 
-        unsafe {
-            self.nv_context
-                .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
-            self.nv_context.OMSetBlendState(None, None, 0xFFFFFFFF);
-            self.nv_context.RSSetViewports(Some(&[viewport]));
-            self.nv_context
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-            self.nv_context.VSSetShader(&self.vs, None);
-            self.nv_context.PSSetShader(&self.ps, None);
-            self.nv_context
-                .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-            self.nv_context
-                .PSSetShaderResources(0, Some(&[Some(srv.clone())]));
-            self.nv_context.Draw(4, 0);
+            unsafe {
+                self.nv_context
+                    .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+                self.nv_context.OMSetBlendState(None, None, 0xFFFFFFFF);
+                self.nv_context.RSSetViewports(Some(&[viewport]));
+                self.nv_context
+                    .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                self.nv_context.VSSetShader(&self.vs, None);
+                self.nv_context.PSSetShader(&self.ps, None);
+                self.nv_context
+                    .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+                self.nv_context
+                    .PSSetShaderResources(0, Some(&[Some(srv.clone())]));
+                self.nv_context.Draw(4, 0);
 
-            // Alpha-blend hardware mouse cursor onto the tile if visible.
-            if tile.cursor.visible
-                && tile.cursor.width > 0
-                && tile.cursor.height > 0
-                && let Some(cursor_srv) = &tile.cursor.srv
-            {
-                let src_res = tile.descriptor.resolution();
-                if src_res.x > 0 && src_res.y > 0 {
-                    let scale_x = tile.atlas_rect.width as f32 / src_res.x as f32;
-                    let scale_y = tile.atlas_rect.height as f32 / src_res.y as f32;
+                // Alpha-blend hardware mouse cursor onto the tile if visible.
+                if tile.cursor.visible
+                    && tile.cursor.width > 0
+                    && tile.cursor.height > 0
+                    && let Some(cursor_srv) = &tile.cursor.srv
+                {
+                    let src_res = tile.descriptor.resolution();
+                    if src_res.x > 0 && src_res.y > 0 {
+                        let scale_x = atlas_rect.width as f32 / src_res.x as f32;
+                        let scale_y = atlas_rect.height as f32 / src_res.y as f32;
 
-                    let cursor_vp = D3D11_VIEWPORT {
-                        TopLeftX: tile.atlas_rect.x as f32 + tile.cursor.pos_x as f32 * scale_x,
-                        TopLeftY: tile.atlas_rect.y as f32 + tile.cursor.pos_y as f32 * scale_y,
-                        Width: (tile.cursor.width as f32 * scale_x).max(1.0),
-                        Height: (tile.cursor.height as f32 * scale_y).max(1.0),
-                        MinDepth: 0.0,
-                        MaxDepth: 1.0,
-                    };
+                        let cursor_vp = D3D11_VIEWPORT {
+                            TopLeftX: atlas_rect.x as f32 + tile.cursor.pos_x as f32 * scale_x,
+                            TopLeftY: atlas_rect.y as f32 + tile.cursor.pos_y as f32 * scale_y,
+                            Width: (tile.cursor.width as f32 * scale_x).max(1.0),
+                            Height: (tile.cursor.height as f32 * scale_y).max(1.0),
+                            MinDepth: 0.0,
+                            MaxDepth: 1.0,
+                        };
 
-                    self.nv_context
-                        .OMSetBlendState(&self.alpha_blend, None, 0xFFFFFFFF);
-                    self.nv_context.RSSetViewports(Some(&[cursor_vp]));
-                    self.nv_context
-                        .PSSetShaderResources(0, Some(&[Some(cursor_srv.clone())]));
-                    self.nv_context.Draw(4, 0);
+                        self.nv_context
+                            .OMSetBlendState(&self.alpha_blend, None, 0xFFFFFFFF);
+                        self.nv_context.RSSetViewports(Some(&[cursor_vp]));
+                        self.nv_context
+                            .PSSetShaderResources(0, Some(&[Some(cursor_srv.clone())]));
+                        self.nv_context.Draw(4, 0);
+                    }
                 }
-            }
 
-            // Unbind SRV to keep D3D11 resource state clean.
-            self.nv_context.PSSetShaderResources(0, Some(&[None]));
+                // Unbind SRV to keep D3D11 resource state clean.
+                self.nv_context.PSSetShaderResources(0, Some(&[None]));
+            }
         }
     }
 
@@ -442,60 +461,82 @@ impl CaptureBackend for DxgiCaptureBackend {
         Ok(sources)
     }
 
+    fn clear_atlas(&mut self) {
+        self.active_tiles.clear();
+        self.active_wgc_tiles.clear();
+    }
+
     fn configure_atlas(&mut self, layout: &AtlasLayout) -> Result<()> {
         self.refresh_monitors()?;
         self.ensure_atlas_texture(layout.atlas_resolution)?;
-        self.active_tiles.clear();
-        self.active_wgc_tiles.clear();
+        self.clear_atlas();
 
-        for tile in &layout.tiles {
-            match &tile.source_id {
-                CaptureSourceId::Monitor { .. } => {
-                    let desc = self
-                        .monitors
-                        .iter()
-                        .find(|m| m.source_id == tile.source_id)
-                        .cloned()
-                        .ok_or_else(|| {
-                            anyhow!(
-                                "Requested capture source {:?} is not an available DXGI monitor",
-                                tile.source_id
-                            )
-                        })?;
+        let setup_res: Result<()> = (|| {
+            for tile in &layout.tiles {
+                match &tile.source_id {
+                    CaptureSourceId::Monitor { .. } => {
+                        if let Some(existing) = self
+                            .active_tiles
+                            .iter_mut()
+                            .find(|t| t.descriptor.source_id == tile.source_id)
+                        {
+                            existing.atlas_rects.push(tile.atlas_rect);
+                            continue;
+                        }
 
-                    let is_same_device = desc.adapter_index == self.nv_adapter_index;
-                    let (capture_device, capture_context) = if is_same_device {
-                        (self.nv_device.clone(), self.nv_context.clone())
-                    } else {
-                        info!(
-                            "Monitor {} is on adapter {} (vendor 0x{:04X}); enabling cross-adapter staging to NVIDIA encoder",
-                            desc.title, desc.adapter_index, desc.adapter_vendor_id
-                        );
-                        let adapter = unsafe { self.factory.EnumAdapters1(desc.adapter_index) }?;
-                        create_d3d11_device(&adapter)?
-                    };
+                        let desc = self
+                            .monitors
+                            .iter()
+                            .find(|m| m.source_id == tile.source_id)
+                            .cloned()
+                            .ok_or_else(|| {
+                                anyhow!(
+                                    "Requested capture source {:?} is not an available DXGI monitor",
+                                    tile.source_id
+                                )
+                            })?;
 
-                    let duplication = self.create_duplication(&desc, &capture_device)?;
+                        let is_same_device = desc.adapter_index == self.nv_adapter_index;
+                        let (capture_device, capture_context) = if is_same_device {
+                            (self.nv_device.clone(), self.nv_context.clone())
+                        } else {
+                            info!(
+                                "Monitor {} is on adapter {} (vendor 0x{:04X}); enabling cross-adapter staging to NVIDIA encoder",
+                                desc.title, desc.adapter_index, desc.adapter_vendor_id
+                            );
+                            let adapter = unsafe { self.factory.EnumAdapters1(desc.adapter_index) }?;
+                            create_d3d11_device(&adapter)?
+                        };
 
-                    self.active_tiles.push(ActiveMonitorTile {
-                        descriptor: desc,
-                        atlas_rect: tile.atlas_rect,
-                        capture_device,
-                        capture_context,
-                        is_same_device,
-                        duplication: Some(duplication),
-                        nvidia_source_tex: None,
-                        nvidia_source_srv: None,
-                        cross_adapter_staging: None,
-                        cursor: CursorState::default(),
-                        has_ever_acquired: false,
-                    });
-                }
-                CaptureSourceId::Window { hwnd } => {
-                    let wgc_tile = ActiveWgcWindowTile::new(&self.nv_device, *hwnd, tile.atlas_rect)?;
-                    self.active_wgc_tiles.push(wgc_tile);
+                        let duplication = self.create_duplication(&desc, &capture_device)?;
+
+                        self.active_tiles.push(ActiveMonitorTile {
+                            descriptor: desc,
+                            atlas_rects: vec![tile.atlas_rect],
+                            capture_device,
+                            capture_context,
+                            is_same_device,
+                            duplication: Some(duplication),
+                            nvidia_source_tex: None,
+                            nvidia_source_srv: None,
+                            cross_adapter_staging: None,
+                            cursor: CursorState::default(),
+                            has_ever_acquired: false,
+                        });
+                    }
+                    CaptureSourceId::Window { hwnd } => {
+                        let wgc_tile =
+                            ActiveWgcWindowTile::new(&self.nv_device, *hwnd, tile.atlas_rect)?;
+                        self.active_wgc_tiles.push(wgc_tile);
+                    }
                 }
             }
+            Ok(())
+        })();
+
+        if let Err(e) = setup_res {
+            self.clear_atlas();
+            return Err(e);
         }
 
         if let Some(rtv) = &self.atlas_rtv {
@@ -560,6 +601,7 @@ impl CaptureBackend for DxgiCaptureBackend {
                 Ok(()) => {}
             }
 
+            let _release_guard = FrameReleaseGuard(&dupl);
             let mut tile_dirty = false;
 
             // Update hardware mouse pointer state if changed.
@@ -613,9 +655,7 @@ impl CaptureBackend for DxgiCaptureBackend {
                 tile_dirty = true;
             }
 
-            unsafe {
-                let _ = dupl.ReleaseFrame();
-            }
+            drop(_release_guard);
 
             if tile_dirty {
                 any_dirty = true;
@@ -630,6 +670,11 @@ impl CaptureBackend for DxgiCaptureBackend {
                     warn!("WGC window 0x{:X} capture error: {e:#}", wgc.hwnd);
                 }
             }
+        }
+
+        // Prevent a 100% CPU busy-spin when capturing WGC window tiles with zero DXGI monitors.
+        if !any_dirty && self.active_tiles.is_empty() && timeout_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(timeout_ms as u64));
         }
 
         if any_dirty {

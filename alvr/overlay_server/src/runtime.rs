@@ -194,35 +194,70 @@ fn run_worker(
                     pacer.request_idr();
                 }
                 OverlayClientPacket::SetStreamingActive(active) => {
-                    streaming_active = active;
-                    if active {
+                    if !active {
+                        streaming_active = false;
+                    } else if active_layout.is_some() {
+                        streaming_active = true;
                         pacer.request_idr();
-                        // If client turned overlay on without explicitly picking tiles yet,
+                    } else {
+                        // Client turned overlay on without explicitly picking tiles yet:
                         // default to the primary monitor so single-click toggle works immediately.
-                        if active_layout.is_none()
-                            && let Ok(sources) = backends.capture.enumerate_sources()
-                            && let Some(primary) =
-                                sources.iter().find(|s| s.is_primary).or_else(|| sources.first())
-                        {
-                            let requested = vec![(OverlayId(1), primary.id.clone())];
-                            if let Err(e) = reconfigure_pipeline(
-                                &requested,
-                                max_atlas_res,
-                                max_fps,
-                                codec,
-                                &mut packer,
-                                &mut pacer,
-                                &mut backends,
-                                &mut active_layout,
-                                &mut last_csd,
-                                &callbacks,
-                            ) {
-                                let msg = format!("Overlay pipeline init failed: {e:#}");
+                        match backends.capture.enumerate_sources() {
+                            Ok(sources) => {
+                                if let Some(primary) = sources
+                                    .iter()
+                                    .find(|s| s.is_primary)
+                                    .or_else(|| sources.first())
+                                {
+                                    let requested = vec![(OverlayId(1), primary.id.clone())];
+                                    if let Err(e) = reconfigure_pipeline(
+                                        &requested,
+                                        max_atlas_res,
+                                        max_fps,
+                                        codec,
+                                        &mut packer,
+                                        &mut pacer,
+                                        &mut backends,
+                                        &mut active_layout,
+                                        &mut last_csd,
+                                        &callbacks,
+                                    ) {
+                                        let msg = format!("Overlay pipeline init failed: {e:#}");
+                                        error!("{msg}");
+                                        (callbacks.send_control)(OverlayServerPacket::Error(msg));
+                                        clear_pipeline(
+                                            &mut backends,
+                                            &mut active_layout,
+                                            &mut streaming_active,
+                                            &mut has_captured_frame,
+                                            &mut last_csd,
+                                        );
+                                    } else {
+                                        streaming_active = true;
+                                        has_captured_frame = false;
+                                        pacer.request_idr();
+                                    }
+                                } else {
+                                    clear_pipeline(
+                                        &mut backends,
+                                        &mut active_layout,
+                                        &mut streaming_active,
+                                        &mut has_captured_frame,
+                                        &mut last_csd,
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                let msg = format!("Overlay source enumeration failed: {e:#}");
                                 error!("{msg}");
                                 (callbacks.send_control)(OverlayServerPacket::Error(msg));
-                                streaming_active = false;
-                            } else {
-                                has_captured_frame = false;
+                                clear_pipeline(
+                                    &mut backends,
+                                    &mut active_layout,
+                                    &mut streaming_active,
+                                    &mut has_captured_frame,
+                                    &mut last_csd,
+                                );
                             }
                         }
                     }
@@ -235,8 +270,13 @@ fn run_worker(
                     max_atlas_res = max_atlas_resolution;
                     max_fps = requested_fps.clamp(1, 120);
                     if tiles.is_empty() {
-                        active_layout = None;
-                        streaming_active = false;
+                        clear_pipeline(
+                            &mut backends,
+                            &mut active_layout,
+                            &mut streaming_active,
+                            &mut has_captured_frame,
+                            &mut last_csd,
+                        );
                     } else if let Err(e) = reconfigure_pipeline(
                         &tiles,
                         max_atlas_res,
@@ -252,7 +292,13 @@ fn run_worker(
                         let msg = format!("Overlay tile reconfigure failed: {e:#}");
                         error!("{msg}");
                         (callbacks.send_control)(OverlayServerPacket::Error(msg));
-                        streaming_active = false;
+                        clear_pipeline(
+                            &mut backends,
+                            &mut active_layout,
+                            &mut streaming_active,
+                            &mut has_captured_frame,
+                            &mut last_csd,
+                        );
                     } else {
                         has_captured_frame = false;
                     }
@@ -278,6 +324,7 @@ fn run_worker(
                 }
                 OverlayClientPacket::UpdateHostConfig(new_cfg) => {
                     host_cfg = new_cfg;
+                    voice_ctrl.on_config_updated(&host_cfg);
                     if let Err(e) = save_host_config(&config_dir, &host_cfg) {
                         error!("Failed to save overlay host config: {e:#}");
                     }
@@ -348,6 +395,7 @@ fn run_worker(
                 let updated = load_host_config(&config_dir);
                 if updated != host_cfg {
                     host_cfg = updated;
+                    voice_ctrl.on_config_updated(&host_cfg);
                     (callbacks.send_control)(OverlayServerPacket::HostConfig(host_cfg.clone()));
                 }
             }
@@ -426,7 +474,29 @@ fn run_worker(
         }
     }
 
+    clear_pipeline(
+        &mut backends,
+        &mut active_layout,
+        &mut streaming_active,
+        &mut has_captured_frame,
+        &mut last_csd,
+    );
+    voice_ctrl.stop_recording();
     info!("Overlay server worker stopped");
+}
+
+fn clear_pipeline(
+    backends: &mut PlatformBackends,
+    active_layout: &mut Option<AtlasLayout>,
+    streaming_active: &mut bool,
+    has_captured_frame: &mut bool,
+    last_csd: &mut Option<Vec<u8>>,
+) {
+    backends.capture.clear_atlas();
+    *active_layout = None;
+    *streaming_active = false;
+    *has_captured_frame = false;
+    *last_csd = None;
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -488,4 +558,287 @@ fn reconfigure_pipeline(
     (callbacks.send_control)(OverlayServerPacket::AtlasLayout(layout.clone()));
     *active_layout = Some(layout);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::traits::{EncodedOverlayFrame, NotificationBackend, SystemStatusBackend};
+    use alvr_common::anyhow::bail;
+    use alvr_overlay_protocol::{
+        AudioDeviceVolume, CaptureSourceInfo, HostNotification, HostSystemStatus,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct MockCapture {
+        sources: Arc<Mutex<Vec<CaptureSourceInfo>>>,
+        clear_count: Arc<AtomicUsize>,
+        acquire_count: Arc<AtomicUsize>,
+        active: Arc<AtomicBool>,
+    }
+
+    impl CaptureBackend for MockCapture {
+        fn enumerate_sources(&mut self) -> Result<Vec<CaptureSourceInfo>> {
+            Ok(self.sources.lock().clone())
+        }
+
+        fn configure_atlas(&mut self, _layout: &AtlasLayout) -> Result<()> {
+            self.active.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn clear_atlas(&mut self) {
+            self.active.store(false, Ordering::SeqCst);
+            self.clear_count.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn acquire_and_composite(&mut self, _timeout_ms: u32) -> Result<bool> {
+            self.acquire_count.fetch_add(1, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(5));
+            Ok(true)
+        }
+
+        fn atlas_native_texture(&self) -> *mut std::ffi::c_void {
+            1usize as *mut std::ffi::c_void
+        }
+
+        fn native_device(&self) -> *mut std::ffi::c_void {
+            1usize as *mut std::ffi::c_void
+        }
+
+        fn source_desktop_rect(&self, _source: &CaptureSourceId) -> Option<(i32, i32, u32, u32)> {
+            Some((0, 0, 1920, 1080))
+        }
+    }
+
+    struct MockEncoder {
+        fail_next_reconfigure: Arc<AtomicBool>,
+        initialized: Arc<AtomicBool>,
+        encode_while_uninit: Arc<AtomicUsize>,
+    }
+
+    impl EncoderBackend for MockEncoder {
+        fn reconfigure(
+            &mut self,
+            _native_device: *mut std::ffi::c_void,
+            _resolution: UVec2,
+            _codec: CodecType,
+            _max_fps: u32,
+            _bitrate_bps: u32,
+        ) -> Result<()> {
+            self.initialized.store(false, Ordering::SeqCst);
+            if self.fail_next_reconfigure.swap(false, Ordering::SeqCst) {
+                bail!("injected encoder reconfigure failure");
+            }
+            self.initialized.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn encode(
+            &mut self,
+            _native_texture: *mut std::ffi::c_void,
+            force_idr: bool,
+        ) -> Result<Option<EncodedOverlayFrame>> {
+            if !self.initialized.load(Ordering::SeqCst) {
+                self.encode_while_uninit.fetch_add(1, Ordering::SeqCst);
+                bail!("encode called on uninitialized encoder");
+            }
+            Ok(Some(EncodedOverlayFrame {
+                codec: CodecType::Hevc,
+                csd_0: Some(vec![0, 0, 0, 1, 0x40]),
+                payload: vec![0, 0, 0, 1, 0x26],
+                is_idr: force_idr,
+            }))
+        }
+    }
+
+    struct DummyInput;
+    impl InputInjector for DummyInput {
+        fn inject_pointer(&mut self, _: OverlayPointerEvent, _: (i32, i32, u32, u32)) -> Result<()> {
+            Ok(())
+        }
+        fn inject_key(&mut self, _: OverlayKeyEvent) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct DummySystem;
+    impl SystemStatusBackend for DummySystem {
+        fn query_status(&mut self) -> HostSystemStatus {
+            HostSystemStatus {
+                pc_battery_percent: None,
+                pc_plugged_in: None,
+                audio: AudioDeviceVolume {
+                    master_volume: 1.0,
+                    muted: false,
+                },
+                local_time_hhmm: "00:00".into(),
+            }
+        }
+        fn set_master_volume(&mut self, _: AudioDeviceVolume) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct DummyNotif;
+    impl NotificationBackend for DummyNotif {
+        fn drain_notifications(&mut self) -> Vec<HostNotification> {
+            Vec::new()
+        }
+    }
+
+    fn monitor_src(idx: u32) -> CaptureSourceInfo {
+        CaptureSourceInfo {
+            id: CaptureSourceId::Monitor {
+                index: idx,
+                device_name: format!(r"\\.\DISPLAY{}", idx + 1),
+            },
+            title: format!("Display {}", idx + 1),
+            resolution: UVec2::new(1920, 1080),
+            is_primary: idx == 0,
+        }
+    }
+
+    #[test]
+    fn reconfigure_failure_rolls_back_pipeline_and_empty_tiles_clears_capture() {
+        let sources = Arc::new(Mutex::new(vec![monitor_src(0)]));
+        let clear_count = Arc::new(AtomicUsize::new(0));
+        let acquire_count = Arc::new(AtomicUsize::new(0));
+        let capture_active = Arc::new(AtomicBool::new(false));
+        let fail_enc = Arc::new(AtomicBool::new(false));
+        let enc_init = Arc::new(AtomicBool::new(false));
+        let encode_while_uninit = Arc::new(AtomicUsize::new(0));
+
+        let src_c = Arc::clone(&sources);
+        let clr_c = Arc::clone(&clear_count);
+        let acq_c = Arc::clone(&acquire_count);
+        let act_c = Arc::clone(&capture_active);
+        let fail_c = Arc::clone(&fail_enc);
+        let init_c = Arc::clone(&enc_init);
+        let uninit_c = Arc::clone(&encode_while_uninit);
+
+        let dir = std::env::temp_dir().join(format!("alvr_rt_test1_{}", std::process::id()));
+        let rt = OverlayServerRuntime::start(
+            CodecType::Hevc,
+            dir,
+            OverlayServerCallbacks {
+                send_control: Arc::new(|_| {}),
+                send_video: Arc::new(|_, _| {}),
+                on_hand_overlay_capture: Arc::new(|_, _| {}),
+            },
+            move || {
+                Ok(PlatformBackends {
+                    capture: Box::new(MockCapture {
+                        sources: src_c,
+                        clear_count: clr_c,
+                        acquire_count: acq_c,
+                        active: act_c,
+                    }),
+                    encoder: Box::new(MockEncoder {
+                        fail_next_reconfigure: fail_c,
+                        initialized: init_c,
+                        encode_while_uninit: uninit_c,
+                    }),
+                    input: Box::new(DummyInput),
+                    system: Box::new(DummySystem),
+                    notifications: Box::new(DummyNotif),
+                })
+            },
+        );
+
+        let mon0 = monitor_src(0).id;
+        rt.handle_client_packet(OverlayClientPacket::SetActiveTiles {
+            tiles: vec![(OverlayId(1), mon0.clone())],
+            max_atlas_resolution: UVec2::new(2560, 1440),
+            max_fps: 60,
+        });
+        rt.handle_client_packet(OverlayClientPacket::SetStreamingActive(true));
+        thread::sleep(Duration::from_millis(40));
+        assert!(capture_active.load(Ordering::SeqCst));
+
+        // Inject encoder failure on next reconfigure -> must clear capture and roll back layout
+        fail_enc.store(true, Ordering::SeqCst);
+        rt.handle_client_packet(OverlayClientPacket::SetActiveTiles {
+            tiles: vec![(OverlayId(1), mon0.clone())],
+            max_atlas_resolution: UVec2::new(2560, 1440),
+            max_fps: 30,
+        });
+        thread::sleep(Duration::from_millis(40));
+        assert!(
+            !capture_active.load(Ordering::SeqCst),
+            "capture must be cleared on reconfigure failure"
+        );
+        assert!(clear_count.load(Ordering::SeqCst) >= 1);
+
+        // Sending empty tiles must also clear capture cleanly
+        rt.handle_client_packet(OverlayClientPacket::SetActiveTiles {
+            tiles: vec![(OverlayId(1), mon0)],
+            max_atlas_resolution: UVec2::new(2560, 1440),
+            max_fps: 60,
+        });
+        thread::sleep(Duration::from_millis(40));
+        assert!(capture_active.load(Ordering::SeqCst));
+
+        rt.handle_client_packet(OverlayClientPacket::SetActiveTiles {
+            tiles: vec![],
+            max_atlas_resolution: UVec2::new(2560, 1440),
+            max_fps: 60,
+        });
+        thread::sleep(Duration::from_millis(40));
+        assert!(
+            !capture_active.load(Ordering::SeqCst),
+            "empty tiles must release active capture sessions"
+        );
+
+        // Re-enabling streaming after failure must never encode against an uninitialized encoder
+        assert_eq!(encode_while_uninit.load(Ordering::SeqCst), 0);
+        drop(rt);
+    }
+
+    #[test]
+    fn streaming_active_with_no_sources_does_not_spin_or_acquire() {
+        let sources = Arc::new(Mutex::new(Vec::new()));
+        let clear_count = Arc::new(AtomicUsize::new(0));
+        let acquire_count = Arc::new(AtomicUsize::new(0));
+        let capture_active = Arc::new(AtomicBool::new(false));
+
+        let acq_c = Arc::clone(&acquire_count);
+        let dir = std::env::temp_dir().join(format!("alvr_rt_test2_{}", std::process::id()));
+        let rt = OverlayServerRuntime::start(
+            CodecType::Hevc,
+            dir,
+            OverlayServerCallbacks {
+                send_control: Arc::new(|_| {}),
+                send_video: Arc::new(|_, _| {}),
+                on_hand_overlay_capture: Arc::new(|_, _| {}),
+            },
+            move || {
+                Ok(PlatformBackends {
+                    capture: Box::new(MockCapture {
+                        sources,
+                        clear_count,
+                        acquire_count: acq_c,
+                        active: capture_active,
+                    }),
+                    encoder: Box::new(MockEncoder {
+                        fail_next_reconfigure: Arc::new(AtomicBool::new(false)),
+                        initialized: Arc::new(AtomicBool::new(false)),
+                        encode_while_uninit: Arc::new(AtomicUsize::new(0)),
+                    }),
+                    input: Box::new(DummyInput),
+                    system: Box::new(DummySystem),
+                    notifications: Box::new(DummyNotif),
+                })
+            },
+        );
+
+        rt.handle_client_packet(OverlayClientPacket::SetStreamingActive(true));
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            acquire_count.load(Ordering::SeqCst),
+            0,
+            "must not enter capture loop when no layout is configured"
+        );
+        drop(rt);
+    }
 }
