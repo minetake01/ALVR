@@ -40,7 +40,6 @@ pub fn host_config_modified_time(config_dir: &Path) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alvr_overlay_protocol::{KeyboardLayout, KeyboardMode};
 
     #[test]
     fn host_config_roundtrip_preserves_opt_in_voice_default() {
@@ -54,8 +53,9 @@ mod tests {
         assert!(default_cfg.voice_model.is_none());
 
         let mut custom = default_cfg;
-        custom.keyboard_mode = KeyboardMode::FullSize;
-        custom.keyboard_layout = KeyboardLayout::Jis;
+        custom.max_fps = 60;
+        custom.bitrate_mbps = 55;
+        custom.notifications_enabled = false;
         save_host_config(&dir, &custom).unwrap();
 
         let reloaded = load_host_config(&dir);

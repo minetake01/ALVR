@@ -13,8 +13,8 @@ use alvr_common::{
     info,
 };
 use alvr_overlay_client::{
-    CYLINDER_MAX_ANGLE_RAD, CYLINDER_MIN_ANGLE_RAD, HandOverlayInput, SurfaceUpload,
-    UiSurfaceKind, cylinder_layer_pose, cylinder_radius, laser,
+    CYLINDER_MAX_ANGLE_RAD, CYLINDER_MIN_ANGLE_RAD, HandOverlayInput, OrderedOverlayLayer,
+    SurfaceUpload, UiSurfaceKind, cylinder_layer_pose, cylinder_radius, laser, sort_overlay_layers,
 };
 use alvr_overlay_protocol::OverlayShape;
 use openxr as xr;
@@ -545,83 +545,92 @@ pub fn run(options: Options, quit: Arc<AtomicBool>) -> Result<()> {
             | xr::CompositionLayerFlags::UNPREMULTIPLIED_ALPHA;
         let mut quads: Vec<xr::CompositionLayerQuad<xr::D3D11>> = vec![];
         let mut cylinders: Vec<xr::CompositionLayerCylinderKHR<xr::D3D11>> = vec![];
-        // Submission order = draw order: panels, UI, laser. Track it with indices.
+        // Submission order = draw order: panels & UI sorted back-to-front, then laser on top.
         let mut order: Vec<(bool, usize)> = vec![];
+        let uploaded_atlas = atlas.as_ref().filter(|a| a.uploaded);
 
-        if let Some(atlas) = atlas.as_ref().filter(|a| a.uploaded) {
-            for panel in &panels {
-                let r = panel.atlas_rect;
-                let sub_image = xr::SwapchainSubImage::new()
-                    .swapchain(&atlas.swapchain)
-                    .image_array_index(0)
-                    .image_rect(xr::Rect2Di {
-                        offset: xr::Offset2Di {
-                            x: r.x as i32,
-                            y: r.y as i32,
-                        },
-                        extent: xr::Extent2Di {
-                            width: r.width as i32,
-                            height: r.height as i32,
-                        },
-                    });
-                match panel.shape {
-                    OverlayShape::Cylinder { central_angle } if supports_cylinder => {
-                        let angle =
-                            central_angle.clamp(CYLINDER_MIN_ANGLE_RAD, CYLINDER_MAX_ANGLE_RAD);
-                        let radius = cylinder_radius(panel.size_meters.x, angle);
-                        order.push((true, cylinders.len()));
-                        cylinders.push(
-                            xr::CompositionLayerCylinderKHR::new()
-                                .space(&stage)
-                                .eye_visibility(xr::EyeVisibility::BOTH)
-                                .sub_image(sub_image)
-                                .pose(to_xr_pose(cylinder_layer_pose(
-                                    panel.screen_center_pose,
-                                    radius,
-                                )))
-                                .radius(radius)
-                                .central_angle(angle)
-                                .aspect_ratio(panel.size_meters.x / panel.size_meters.y.max(0.01)),
-                        );
-                    }
-                    _ => {
-                        order.push((false, quads.len()));
-                        quads.push(
-                            xr::CompositionLayerQuad::new()
-                                .space(&stage)
-                                .eye_visibility(xr::EyeVisibility::BOTH)
-                                .sub_image(sub_image)
-                                .pose(to_xr_pose(panel.screen_center_pose))
-                                .size(xr::Extent2Df {
-                                    width: panel.size_meters.x,
-                                    height: panel.size_meters.y,
-                                }),
-                        );
+        for item in sort_overlay_layers(&panels, &surfaces) {
+            match item {
+                OrderedOverlayLayer::Panel(i) => {
+                    let Some(atlas) = uploaded_atlas else {
+                        continue;
+                    };
+                    let panel = &panels[i];
+                    let r = panel.atlas_rect;
+                    let sub_image = xr::SwapchainSubImage::new()
+                        .swapchain(&atlas.swapchain)
+                        .image_array_index(0)
+                        .image_rect(xr::Rect2Di {
+                            offset: xr::Offset2Di {
+                                x: r.x as i32,
+                                y: r.y as i32,
+                            },
+                            extent: xr::Extent2Di {
+                                width: r.width as i32,
+                                height: r.height as i32,
+                            },
+                        });
+                    match panel.shape {
+                        OverlayShape::Cylinder { central_angle } if supports_cylinder => {
+                            let angle =
+                                central_angle.clamp(CYLINDER_MIN_ANGLE_RAD, CYLINDER_MAX_ANGLE_RAD);
+                            let radius = cylinder_radius(panel.size_meters.x, angle);
+                            order.push((true, cylinders.len()));
+                            cylinders.push(
+                                xr::CompositionLayerCylinderKHR::new()
+                                    .space(&stage)
+                                    .eye_visibility(xr::EyeVisibility::BOTH)
+                                    .sub_image(sub_image)
+                                    .pose(to_xr_pose(cylinder_layer_pose(
+                                        panel.screen_center_pose,
+                                        radius,
+                                    )))
+                                    .radius(radius)
+                                    .central_angle(angle)
+                                    .aspect_ratio(
+                                        panel.size_meters.x / panel.size_meters.y.max(0.01),
+                                    ),
+                            );
+                        }
+                        _ => {
+                            order.push((false, quads.len()));
+                            quads.push(
+                                xr::CompositionLayerQuad::new()
+                                    .space(&stage)
+                                    .eye_visibility(xr::EyeVisibility::BOTH)
+                                    .sub_image(sub_image)
+                                    .pose(to_xr_pose(panel.screen_center_pose))
+                                    .size(xr::Extent2Df {
+                                        width: panel.size_meters.x,
+                                        height: panel.size_meters.y,
+                                    }),
+                            );
+                        }
                     }
                 }
+                OrderedOverlayLayer::Ui(i) => {
+                    let surface = &surfaces[i];
+                    let Some(slot) = ui_slots.get(&surface.kind).filter(|s| s.uploaded) else {
+                        continue;
+                    };
+                    if surface.opacity <= 0.005 {
+                        continue;
+                    }
+                    order.push((false, quads.len()));
+                    quads.push(
+                        xr::CompositionLayerQuad::new()
+                            .layer_flags(alpha)
+                            .space(&stage)
+                            .eye_visibility(xr::EyeVisibility::BOTH)
+                            .sub_image(slot.sub_image())
+                            .pose(to_xr_pose(surface.pose))
+                            .size(xr::Extent2Df {
+                                width: surface.size_meters.x,
+                                height: surface.size_meters.y,
+                            }),
+                    );
+                }
             }
-        }
-
-        for surface in &surfaces {
-            let Some(slot) = ui_slots.get(&surface.kind).filter(|s| s.uploaded) else {
-                continue;
-            };
-            if surface.opacity <= 0.005 {
-                continue;
-            }
-            order.push((false, quads.len()));
-            quads.push(
-                xr::CompositionLayerQuad::new()
-                    .layer_flags(alpha)
-                    .space(&stage)
-                    .eye_visibility(xr::EyeVisibility::BOTH)
-                    .sub_image(slot.sub_image())
-                    .pose(to_xr_pose(surface.pose))
-                    .size(xr::Extent2Df {
-                        width: surface.size_meters.x,
-                        height: surface.size_meters.y,
-                    }),
-            );
         }
 
         for l in lasers.into_iter().flatten() {

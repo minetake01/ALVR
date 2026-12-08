@@ -4,15 +4,79 @@ use crate::{
 };
 use alvr_common::glam::{UVec2, Vec2};
 pub use alvr_overlay_protocol::{
-    DominantHand, GlanceSensitivity, KeyboardLayout, KeyboardMode, NotifPosition, OrientationMode,
-    OverlayHostConfig, RightClickMode, VoiceLanguage, VoiceModelId, VoiceStatus,
+    DEFAULT_WRIST_OFFSET, DominantHand, GlanceSensitivity, KeyboardLayout, KeyboardMode,
+    NotifPosition, OrientationMode, OverlayHostConfig, RightClickMode, VoiceLanguage,
+    VoiceModelId, VoiceStatus,
 };
 use alvr_overlay_protocol::{
     CaptureSourceId, CaptureSourceInfo, HostNotification, HostSystemStatus, OverlayAnchor,
     OverlayId, OverlayPanelConfig, OverlayShape, StreamMetricsSnapshot,
 };
+use serde::{Deserialize, Serialize};
 
-pub type GlobalOverlayPrefs = OverlayHostConfig;
+/// Quest-side overlay preferences persisted locally in `overlay_prefs.json`.
+///
+/// Only `max_fps` and `notifications_enabled` are mirrored with PC `OverlayHostConfig`; all other
+/// fields are strictly local to the headset so PC Dashboard changes never overwrite them.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct GlobalOverlayPrefs {
+    pub dominant_hand: DominantHand,
+    pub right_click_mode: RightClickMode,
+    pub reduced_motion: bool,
+    pub pointer_smoothing: f32,
+    pub scroll_speed: f32,
+    pub glance_sensitivity: GlanceSensitivity,
+    pub wrist_scale: f32,
+    pub wrist_offset: [f32; 3],
+    pub wrist_pos_locked: bool,
+    pub orientation_mode: OrientationMode,
+    pub default_curved: bool,
+    pub default_width_m: f32,
+    pub max_fps: u32,
+    pub keyboard_mode: KeyboardMode,
+    pub keyboard_layout: KeyboardLayout,
+    pub keyboard_scale: f32,
+    pub keyboard_auto_hide: bool,
+    pub notifications_enabled: bool,
+    pub notification_scale: f32,
+    pub notification_pos: NotifPosition,
+    pub low_battery_warn_pct: u8,
+}
+
+impl Default for GlobalOverlayPrefs {
+    fn default() -> Self {
+        Self::new(45, true)
+    }
+}
+
+impl GlobalOverlayPrefs {
+    pub fn new(default_max_fps: u32, supports_cylinder: bool) -> Self {
+        Self {
+            dominant_hand: DominantHand::Right,
+            right_click_mode: RightClickMode::TouchModTrigger,
+            reduced_motion: false,
+            pointer_smoothing: 0.40,
+            scroll_speed: 0.28,
+            glance_sensitivity: GlanceSensitivity::Normal,
+            wrist_scale: 1.0,
+            wrist_offset: DEFAULT_WRIST_OFFSET,
+            wrist_pos_locked: false,
+            orientation_mode: OrientationMode::Auto,
+            default_curved: supports_cylinder,
+            default_width_m: 1.35,
+            max_fps: default_max_fps.clamp(30, 60),
+            keyboard_mode: KeyboardMode::Compact,
+            keyboard_layout: KeyboardLayout::Ansi,
+            keyboard_scale: 1.0,
+            keyboard_auto_hide: true,
+            notifications_enabled: true,
+            notification_scale: 1.0,
+            notification_pos: NotifPosition::TopRight,
+            low_battery_warn_pct: 20,
+        }
+    }
+}
 
 pub const TOOLBAR_TEX_W: u32 = 500;
 pub const TOOLBAR_TEX_H: u32 = 72;
@@ -157,11 +221,18 @@ impl<A: Clone> UiButton<A> {
 }
 
 /// Client-only ergonomic flags layered on top of `OverlayPanelConfig`.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PanelUiExtras {
     pub pinned: bool,
     pub move_locked: bool,
     pub brightness: f32,
+}
+
+impl Default for PanelUiExtras {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PanelUiExtras {
@@ -212,6 +283,15 @@ pub enum SettingsTab {
     Display,
     Keyboard,
     Alerts,
+    Layouts,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutSlotFeedback {
+    Saved(usize),
+    Loaded(usize),
+    Cleared(usize),
+    Error(usize),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -220,7 +300,7 @@ pub enum WristMenuAction {
     RecenterWorldPanels,
     ToggleMetrics,
     ToggleGlobalSettings,
-    SaveLayout,
+    ToggleLayouts,
     CloseAllPanels,
     ToggleMute,
     DragVolume,
@@ -265,7 +345,9 @@ pub enum GlobalSettingsAction {
     SetLowBatteryWarn(u8),
     SendTestNotification,
     DragSlider(GlobalSliderKind),
-    SaveNow,
+    SaveLayoutSlot(usize),
+    LoadLayoutSlot(usize),
+    ClearLayoutSlot(usize),
     Close,
 }
 
@@ -884,6 +966,7 @@ pub fn build_wrist_menu_buttons(
     master_volume: f32,
     metrics_open: bool,
     global_settings_open: bool,
+    layouts_open: bool,
     panels: &[OverlayPanelConfig],
 ) -> Vec<UiButton<WristMenuAction>> {
     let mut buttons = vec![
@@ -939,12 +1022,16 @@ pub fn build_wrist_menu_buttons(
         UiButton {
             rect_uv: [0.662, 0.06, 0.810, 0.34],
             extra_rect_uv: None,
-            label: "Save".into(),
+            label: "Layouts".into(),
             value_text: None,
             icon: Some(IconKind::Save),
-            style: ButtonStyle::Normal,
+            style: if layouts_open {
+                ButtonStyle::Active
+            } else {
+                ButtonStyle::Normal
+            },
             slider_value: None,
-            action: WristMenuAction::SaveLayout,
+            action: WristMenuAction::ToggleLayouts,
         },
         UiButton {
             rect_uv: [0.820, 0.06, 0.970, 0.34],
@@ -2443,35 +2530,47 @@ pub fn render_metrics_panel(
 pub fn build_global_settings_buttons(
     tab: SettingsTab,
     prefs: &GlobalOverlayPrefs,
+    slot_counts: &[usize; 4],
+    layout_feedback: Option<LayoutSlotFeedback>,
 ) -> Vec<UiButton<GlobalSettingsAction>> {
     let mut buttons = vec![
-        // Header actions
-        UiButton::simple([0.70, 0.04, 0.86, 0.13], "Save", ButtonStyle::Normal, GlobalSettingsAction::SaveNow),
-        UiButton::icon_btn([0.88, 0.04, 0.965, 0.13], IconKind::Close, ButtonStyle::Danger, GlobalSettingsAction::Close),
-        // Top 4-tab segmented bar
+        // Header close action (settings auto-save immediately on every change)
+        UiButton::icon_btn(
+            [0.88, 0.04, 0.965, 0.13],
+            IconKind::Close,
+            ButtonStyle::Danger,
+            GlobalSettingsAction::Close,
+        ),
+        // Top 5-tab segmented bar
         UiButton::simple(
-            [0.035, 0.16, 0.258, 0.255],
+            [0.035, 0.16, 0.213, 0.255],
             "General",
             if tab == SettingsTab::General { ButtonStyle::Active } else { ButtonStyle::Subtle },
             GlobalSettingsAction::SelectTab(SettingsTab::General),
         ),
         UiButton::simple(
-            [0.270, 0.16, 0.493, 0.255],
-            "Wrist & Panels",
+            [0.223, 0.16, 0.401, 0.255],
+            "Display",
             if tab == SettingsTab::Display { ButtonStyle::Active } else { ButtonStyle::Subtle },
             GlobalSettingsAction::SelectTab(SettingsTab::Display),
         ),
         UiButton::simple(
-            [0.505, 0.16, 0.728, 0.255],
+            [0.411, 0.16, 0.589, 0.255],
             "Keyboard",
             if tab == SettingsTab::Keyboard { ButtonStyle::Active } else { ButtonStyle::Subtle },
             GlobalSettingsAction::SelectTab(SettingsTab::Keyboard),
         ),
         UiButton::simple(
-            [0.740, 0.16, 0.965, 0.255],
+            [0.599, 0.16, 0.777, 0.255],
             "Alerts",
             if tab == SettingsTab::Alerts { ButtonStyle::Active } else { ButtonStyle::Subtle },
             GlobalSettingsAction::SelectTab(SettingsTab::Alerts),
+        ),
+        UiButton::simple(
+            [0.787, 0.16, 0.965, 0.255],
+            "Layouts",
+            if tab == SettingsTab::Layouts { ButtonStyle::Active } else { ButtonStyle::Subtle },
+            GlobalSettingsAction::SelectTab(SettingsTab::Layouts),
         ),
     ];
 
@@ -2816,6 +2915,47 @@ pub fn build_global_settings_buttons(
                 ),
             ]);
         }
+        SettingsTab::Layouts => {
+            for (slot, &count) in slot_counts.iter().enumerate() {
+                let y0 = 0.315 + slot as f32 * 0.162;
+                let y1 = y0 + 0.138;
+                let (load_label, load_style) = match layout_feedback {
+                    Some(LayoutSlotFeedback::Loaded(s)) if s == slot => ("Loaded", ButtonStyle::Active),
+                    _ if count > 0 => ("Load", ButtonStyle::Normal),
+                    _ => ("Load", ButtonStyle::Subtle),
+                };
+                let (save_label, save_style) = match layout_feedback {
+                    Some(LayoutSlotFeedback::Saved(s)) if s == slot => ("Saved", ButtonStyle::Active),
+                    Some(LayoutSlotFeedback::Error(s)) if s == slot => ("Error", ButtonStyle::Danger),
+                    _ => ("Save", ButtonStyle::Normal),
+                };
+                let clear_style = match layout_feedback {
+                    Some(LayoutSlotFeedback::Cleared(s)) if s == slot => ButtonStyle::Active,
+                    _ if count > 0 => ButtonStyle::Danger,
+                    _ => ButtonStyle::Subtle,
+                };
+                buttons.extend([
+                    UiButton::simple(
+                        [0.535, y0, 0.685, y1],
+                        load_label,
+                        load_style,
+                        GlobalSettingsAction::LoadLayoutSlot(slot),
+                    ),
+                    UiButton::simple(
+                        [0.697, y0, 0.847, y1],
+                        save_label,
+                        save_style,
+                        GlobalSettingsAction::SaveLayoutSlot(slot),
+                    ),
+                    UiButton::icon_btn(
+                        [0.859, y0, 0.965, y1],
+                        IconKind::Trash,
+                        clear_style,
+                        GlobalSettingsAction::ClearLayoutSlot(slot),
+                    ),
+                ]);
+            }
+        }
     }
 
     buttons
@@ -2823,6 +2963,8 @@ pub fn build_global_settings_buttons(
 
 pub fn render_global_settings(
     tab: SettingsTab,
+    slot_counts: &[usize; 4],
+    active_slot: usize,
     buttons: &[UiButton<GlobalSettingsAction>],
     hovered_idx: [Option<usize>; 2],
 ) -> Vec<u8> {
@@ -2836,7 +2978,9 @@ pub fn render_global_settings(
     canvas.draw_icon(IconKind::Gear, 32.0, 0.085 * h, 20.0, Rgba::ACCENT);
     canvas.draw_text_in_rect("OVERLAY SETTINGS", 52.0, 0.04 * h, 280.0, 0.09 * h, 18.5, FontWeight::SemiBold, Rgba::TEXT_PRIMARY, false);
     canvas.draw_line(22.0, 0.28 * h, w - 22.0, 0.28 * h, 1.1, Rgba::PANEL_BORDER);
-    canvas.draw_line(0.505 * w, 0.30 * h, 0.505 * w, h - 22.0, 1.1, Rgba::PANEL_BORDER);
+    if tab != SettingsTab::Layouts {
+        canvas.draw_line(0.505 * w, 0.30 * h, 0.505 * w, h - 22.0, 1.1, Rgba::PANEL_BORDER);
+    }
 
     match tab {
         SettingsTab::General => {
@@ -2895,6 +3039,51 @@ pub fn render_global_settings(
             canvas.draw_text_weighted("NOTIFICATION PLACEMENT", 0.038 * w, 0.512 * h, 250.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
             canvas.draw_text_weighted("HMD LOW BATTERY WARNING", 0.038 * w, 0.722 * h, 260.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
             canvas.draw_text_weighted("PREVIEW", 0.528 * w, 0.302 * h, 240.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
+        }
+        SettingsTab::Layouts => {
+            for (slot, &count) in slot_counts.iter().enumerate() {
+                let y0 = (0.315 + slot as f32 * 0.162) * h;
+                let bh = 0.138 * h;
+                let x = 0.035 * w;
+                let bw = 0.485 * w;
+                let is_active = slot == active_slot && count > 0;
+                canvas.fill_rounded_rect(x, y0, bw, bh, 12.0, Rgba::CARD_BG);
+                if is_active {
+                    canvas.stroke_rounded_rect(x, y0, bw, bh, 12.0, 1.4, Rgba::ACCENT);
+                }
+                let title = if is_active {
+                    format!("Slot {}  •  Active", slot + 1)
+                } else {
+                    format!("Slot {}", slot + 1)
+                };
+                let subtitle = match count {
+                    0 => "Empty".into(),
+                    1 => "1 panel saved".into(),
+                    n => format!("{n} panels saved"),
+                };
+                canvas.draw_text_in_rect(
+                    &title,
+                    x + 14.0,
+                    y0 + 4.0,
+                    bw - 24.0,
+                    bh * 0.50,
+                    16.0,
+                    FontWeight::SemiBold,
+                    if is_active { Rgba::ACCENT } else { Rgba::TEXT_PRIMARY },
+                    false,
+                );
+                canvas.draw_text_in_rect(
+                    &subtitle,
+                    x + 14.0,
+                    y0 + bh * 0.48,
+                    bw - 24.0,
+                    bh * 0.44,
+                    13.0,
+                    FontWeight::Regular,
+                    Rgba::TEXT_MUTED,
+                    false,
+                );
+            }
         }
     }
 
@@ -3020,7 +3209,7 @@ mod tests {
             assert_eq!(hit_test_buttons(&watch, center).map(|(idx, _)| idx), Some(i));
         }
 
-        let menu = build_wrist_menu_buttons(false, 0.72, false, false, &[panel.clone()]);
+        let menu = build_wrist_menu_buttons(false, 0.72, false, false, false, &[panel.clone()]);
         for (i, b) in menu.iter().enumerate() {
             let center = Vec2::new((b.rect_uv[0] + b.rect_uv[2]) * 0.5, (b.rect_uv[1] + b.rect_uv[3]) * 0.5);
             assert_eq!(hit_test_buttons(&menu, center).map(|(idx, _)| idx), Some(i));
@@ -3048,14 +3237,20 @@ mod tests {
             SettingsTab::Display,
             SettingsTab::Keyboard,
             SettingsTab::Alerts,
+            SettingsTab::Layouts,
         ] {
-            let gs_btns = build_global_settings_buttons(tab, &GlobalOverlayPrefs::new(45, true));
+            let gs_btns = build_global_settings_buttons(
+                tab,
+                &GlobalOverlayPrefs::new(45, true),
+                &[1, 0, 2, 0],
+                None,
+            );
             for (i, b) in gs_btns.iter().enumerate() {
                 let center = Vec2::new((b.rect_uv[0] + b.rect_uv[2]) * 0.5, (b.rect_uv[1] + b.rect_uv[3]) * 0.5);
                 assert_eq!(hit_test_buttons(&gs_btns, center).map(|(idx, _)| idx), Some(i));
             }
             assert_eq!(
-                render_global_settings(tab, &gs_btns, [Some(2), None]).len(),
+                render_global_settings(tab, &[1, 0, 2, 0], 0, &gs_btns, [Some(2), None]).len(),
                 (GLOBAL_SETTINGS_TEX_W * GLOBAL_SETTINGS_TEX_H * 4) as usize
             );
         }

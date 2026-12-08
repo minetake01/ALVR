@@ -16,8 +16,9 @@ use alvr_graphics::{
     UiRectPatch,
 };
 use alvr_overlay_client::{
-    CYLINDER_MAX_ANGLE_RAD, CYLINDER_MIN_ANGLE_RAD, OverlayManager, RenderOverlayPanel,
-    RenderUiSurface, SurfaceUpload, UiSurfaceKind, cylinder_layer_pose, cylinder_radius, laser,
+    CYLINDER_MAX_ANGLE_RAD, CYLINDER_MIN_ANGLE_RAD, OrderedOverlayLayer, OverlayManager,
+    RenderOverlayPanel, RenderUiSurface, SurfaceUpload, UiSurfaceKind, cylinder_layer_pose,
+    cylinder_radius, laser, sort_overlay_layers,
     ui_widgets::{
         GLOBAL_SETTINGS_TEX_H, GLOBAL_SETTINGS_TEX_W, KEYBOARD_COMPACT_TEX_H,
         KEYBOARD_COMPACT_TEX_W, METRICS_TEX_H, METRICS_TEX_W, NOTIF_TEX_H, NOTIF_TEX_W,
@@ -561,170 +562,181 @@ impl OpenXrOverlayPipeline {
         let panels = &self.cached_panels;
 
         let mut layers = Vec::with_capacity(panels.len() + ui_surfaces.len() + 4);
+        let atlas_h = self.atlas_resolution.y as i32;
 
-        // 1. Desktop / Window overlay panels
-        if self.has_decoded_frame
-            && let Some(atlas_swapchain) = &self.atlas_swapchain
-        {
-            let atlas_h = self.atlas_resolution.y as i32;
-
-            for (panel_idx, panel) in panels.iter().enumerate() {
-                let gl_offset_y =
-                    (atlas_h - (panel.atlas_rect.y as i32 + panel.atlas_rect.height as i32)).max(0);
-                let rect = xr::Rect2Di {
-                    offset: xr::Offset2Di {
-                        x: panel.atlas_rect.x as i32,
-                        y: gl_offset_y,
-                    },
-                    extent: xr::Extent2Di {
-                        width: panel.atlas_rect.width as i32,
-                        height: panel.atlas_rect.height as i32,
-                    },
-                };
-
-                let sub_image = xr::SwapchainSubImage::new()
-                    .swapchain(atlas_swapchain)
-                    .image_array_index(0)
-                    .image_rect(rect);
-
-                let use_color_scale = self.supports_color_scale
-                    && (panel.opacity < 0.99 || panel.brightness < 0.99);
-                let flags = if self.supports_color_scale && panel.opacity < 0.99 {
-                    xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
-                        | xr::CompositionLayerFlags::UNPREMULTIPLIED_ALPHA
-                } else {
-                    xr::CompositionLayerFlags::EMPTY
-                };
-
-                let next_ptr: *const std::ffi::c_void = if use_color_scale
-                    && let Some(scale) = self.panel_color_scales.get(panel_idx)
-                {
-                    ptr::from_ref(scale).cast()
-                } else if let Some(settings) = self.layer_settings.as_deref() {
-                    ptr::from_ref(settings).cast()
-                } else {
-                    ptr::null()
-                };
-
-                match panel.shape {
-                    OverlayShape::Cylinder { central_angle } if self.supports_cylinder => {
-                        let angle =
-                            central_angle.clamp(CYLINDER_MIN_ANGLE_RAD, CYLINDER_MAX_ANGLE_RAD);
-                        let radius = cylinder_radius(panel.size_meters.x, angle);
-                        let cyl_pose = cylinder_layer_pose(panel.screen_center_pose, radius);
-                        let aspect_ratio = panel.size_meters.x / panel.size_meters.y.max(0.01);
-
-                        let cyl = xr::CompositionLayerCylinderKHR::new()
-                            .layer_flags(flags)
-                            .space(stage_space)
-                            .eye_visibility(xr::EyeVisibility::BOTH)
-                            .sub_image(sub_image)
-                            .pose(crate::to_xr_pose(cyl_pose))
-                            .radius(radius)
-                            .central_angle(angle)
-                            .aspect_ratio(aspect_ratio);
-
-                        let cyl = if !next_ptr.is_null() {
-                            unsafe {
-                                xr::CompositionLayerCylinderKHR::from_raw(
-                                    xr::sys::CompositionLayerCylinderKHR {
-                                        next: next_ptr,
-                                        ..cyl.into_raw()
-                                    },
-                                )
-                            }
-                        } else {
-                            cyl
-                        };
-
-                        layers.push(OverlayLayerItem::Cylinder(cyl));
+        // 1 & 2. Desktop panels and client-rendered UI Quads sorted together strictly back-to-front
+        // (farthest first, closest last) so OpenXR painter's-algorithm compositing preserves true
+        // 3D depth order between wrist watch/menu, keyboard, settings, and desktop panels.
+        for item in sort_overlay_layers(panels, ui_surfaces) {
+            match item {
+                OrderedOverlayLayer::Panel(panel_idx) => {
+                    if !self.has_decoded_frame {
+                        continue;
                     }
-                    _ => {
-                        let quad = xr::CompositionLayerQuad::new()
-                            .layer_flags(flags)
-                            .space(stage_space)
-                            .eye_visibility(xr::EyeVisibility::BOTH)
-                            .sub_image(sub_image)
-                            .pose(crate::to_xr_pose(panel.screen_center_pose))
-                            .size(xr::Extent2Df {
-                                width: panel.size_meters.x,
-                                height: panel.size_meters.y,
-                            });
+                    let Some(atlas_swapchain) = &self.atlas_swapchain else {
+                        continue;
+                    };
+                    let panel = &panels[panel_idx];
+                    let gl_offset_y = (atlas_h
+                        - (panel.atlas_rect.y as i32 + panel.atlas_rect.height as i32))
+                        .max(0);
+                    let rect = xr::Rect2Di {
+                        offset: xr::Offset2Di {
+                            x: panel.atlas_rect.x as i32,
+                            y: gl_offset_y,
+                        },
+                        extent: xr::Extent2Di {
+                            width: panel.atlas_rect.width as i32,
+                            height: panel.atlas_rect.height as i32,
+                        },
+                    };
 
-                        let quad = if !next_ptr.is_null() {
-                            unsafe {
-                                xr::CompositionLayerQuad::from_raw(xr::sys::CompositionLayerQuad {
-                                    next: next_ptr,
-                                    ..quad.into_raw()
-                                })
-                            }
-                        } else {
-                            quad
-                        };
-
-                        layers.push(OverlayLayerItem::Quad(quad));
-                    }
-                }
-            }
-        }
-
-        // 2. Client-rendered overlay UI Quads (GPU-composited origin-aware fade + scale)
-        for (ui_idx, surf) in ui_surfaces.iter().enumerate() {
-            let Some(slot) = self.ui_slots.get(&surf.kind) else {
-                continue;
-            };
-            if !slot.has_uploaded || surf.opacity <= 0.005 {
-                continue;
-            }
-            let rect = xr::Rect2Di {
-                offset: xr::Offset2Di { x: 0, y: 0 },
-                extent: xr::Extent2Di {
-                    width: surf.texture_size.x as i32,
-                    height: surf.texture_size.y as i32,
-                },
-            };
-            let quad = xr::CompositionLayerQuad::new()
-                .layer_flags(
-                    xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
-                        | xr::CompositionLayerFlags::UNPREMULTIPLIED_ALPHA,
-                )
-                .space(stage_space)
-                .eye_visibility(xr::EyeVisibility::BOTH)
-                .sub_image(
-                    xr::SwapchainSubImage::new()
-                        .swapchain(&slot.swapchain)
+                    let sub_image = xr::SwapchainSubImage::new()
+                        .swapchain(atlas_swapchain)
                         .image_array_index(0)
-                        .image_rect(rect),
-                )
-                .pose(crate::to_xr_pose(surf.pose))
-                .size(xr::Extent2Df {
-                    width: surf.size_meters.x,
-                    height: surf.size_meters.y,
-                });
+                        .image_rect(rect);
 
-            let next_ptr: *const std::ffi::c_void = if self.supports_color_scale
-                && surf.opacity < 0.995
-                && let Some(scale) = self.ui_color_scales.get(ui_idx)
-            {
-                ptr::from_ref(scale).cast()
-            } else if let Some(settings) = self.layer_settings.as_deref() {
-                ptr::from_ref(settings).cast()
-            } else {
-                ptr::null()
-            };
+                    let use_color_scale = self.supports_color_scale
+                        && (panel.opacity < 0.99 || panel.brightness < 0.99);
+                    let flags = if self.supports_color_scale && panel.opacity < 0.99 {
+                        xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
+                            | xr::CompositionLayerFlags::UNPREMULTIPLIED_ALPHA
+                    } else {
+                        xr::CompositionLayerFlags::EMPTY
+                    };
 
-            let quad = if !next_ptr.is_null() {
-                unsafe {
-                    xr::CompositionLayerQuad::from_raw(xr::sys::CompositionLayerQuad {
-                        next: next_ptr,
-                        ..quad.into_raw()
-                    })
+                    let next_ptr: *const std::ffi::c_void = if use_color_scale
+                        && let Some(scale) = self.panel_color_scales.get(panel_idx)
+                    {
+                        ptr::from_ref(scale).cast()
+                    } else if let Some(settings) = self.layer_settings.as_deref() {
+                        ptr::from_ref(settings).cast()
+                    } else {
+                        ptr::null()
+                    };
+
+                    match panel.shape {
+                        OverlayShape::Cylinder { central_angle } if self.supports_cylinder => {
+                            let angle =
+                                central_angle.clamp(CYLINDER_MIN_ANGLE_RAD, CYLINDER_MAX_ANGLE_RAD);
+                            let radius = cylinder_radius(panel.size_meters.x, angle);
+                            let cyl_pose = cylinder_layer_pose(panel.screen_center_pose, radius);
+                            let aspect_ratio =
+                                panel.size_meters.x / panel.size_meters.y.max(0.01);
+
+                            let cyl = xr::CompositionLayerCylinderKHR::new()
+                                .layer_flags(flags)
+                                .space(stage_space)
+                                .eye_visibility(xr::EyeVisibility::BOTH)
+                                .sub_image(sub_image)
+                                .pose(crate::to_xr_pose(cyl_pose))
+                                .radius(radius)
+                                .central_angle(angle)
+                                .aspect_ratio(aspect_ratio);
+
+                            let cyl = if !next_ptr.is_null() {
+                                unsafe {
+                                    xr::CompositionLayerCylinderKHR::from_raw(
+                                        xr::sys::CompositionLayerCylinderKHR {
+                                            next: next_ptr,
+                                            ..cyl.into_raw()
+                                        },
+                                    )
+                                }
+                            } else {
+                                cyl
+                            };
+
+                            layers.push(OverlayLayerItem::Cylinder(cyl));
+                        }
+                        _ => {
+                            let quad = xr::CompositionLayerQuad::new()
+                                .layer_flags(flags)
+                                .space(stage_space)
+                                .eye_visibility(xr::EyeVisibility::BOTH)
+                                .sub_image(sub_image)
+                                .pose(crate::to_xr_pose(panel.screen_center_pose))
+                                .size(xr::Extent2Df {
+                                    width: panel.size_meters.x,
+                                    height: panel.size_meters.y,
+                                });
+
+                            let quad = if !next_ptr.is_null() {
+                                unsafe {
+                                    xr::CompositionLayerQuad::from_raw(
+                                        xr::sys::CompositionLayerQuad {
+                                            next: next_ptr,
+                                            ..quad.into_raw()
+                                        },
+                                    )
+                                }
+                            } else {
+                                quad
+                            };
+
+                            layers.push(OverlayLayerItem::Quad(quad));
+                        }
+                    }
                 }
-            } else {
-                quad
-            };
+                OrderedOverlayLayer::Ui(ui_idx) => {
+                    let surf = &ui_surfaces[ui_idx];
+                    let Some(slot) = self.ui_slots.get(&surf.kind) else {
+                        continue;
+                    };
+                    if !slot.has_uploaded || surf.opacity <= 0.005 {
+                        continue;
+                    }
+                    let rect = xr::Rect2Di {
+                        offset: xr::Offset2Di { x: 0, y: 0 },
+                        extent: xr::Extent2Di {
+                            width: surf.texture_size.x as i32,
+                            height: surf.texture_size.y as i32,
+                        },
+                    };
+                    let quad = xr::CompositionLayerQuad::new()
+                        .layer_flags(
+                            xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
+                                | xr::CompositionLayerFlags::UNPREMULTIPLIED_ALPHA,
+                        )
+                        .space(stage_space)
+                        .eye_visibility(xr::EyeVisibility::BOTH)
+                        .sub_image(
+                            xr::SwapchainSubImage::new()
+                                .swapchain(&slot.swapchain)
+                                .image_array_index(0)
+                                .image_rect(rect),
+                        )
+                        .pose(crate::to_xr_pose(surf.pose))
+                        .size(xr::Extent2Df {
+                            width: surf.size_meters.x,
+                            height: surf.size_meters.y,
+                        });
 
-            layers.push(OverlayLayerItem::Quad(quad));
+                    let next_ptr: *const std::ffi::c_void = if self.supports_color_scale
+                        && surf.opacity < 0.995
+                        && let Some(scale) = self.ui_color_scales.get(ui_idx)
+                    {
+                        ptr::from_ref(scale).cast()
+                    } else if let Some(settings) = self.layer_settings.as_deref() {
+                        ptr::from_ref(settings).cast()
+                    } else {
+                        ptr::null()
+                    };
+
+                    let quad = if !next_ptr.is_null() {
+                        unsafe {
+                            xr::CompositionLayerQuad::from_raw(xr::sys::CompositionLayerQuad {
+                                next: next_ptr,
+                                ..quad.into_raw()
+                            })
+                        }
+                    } else {
+                        quad
+                    };
+
+                    layers.push(OverlayLayerItem::Quad(quad));
+                }
+            }
         }
 
         // 3. 3D glowing laser beam + surface reticle Quads

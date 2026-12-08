@@ -398,25 +398,13 @@ pub const DEFAULT_WRIST_OFFSET: [f32; 3] = [-0.012, 0.082, 0.058];
 
 /// Unified overlay configuration shared across ALVR Dashboard, PC Overlay Server, and VR Client.
 ///
-/// Stored on PC in `<config_dir>/overlay_host_config.json` and mirrored to the VR headset so
-/// changes in either ALVR Dashboard or VR `Prefs` stay synchronized.
+/// Host-side overlay configuration stored on PC in `<config_dir>/overlay_host_config.json`.
+///
+/// Only PC streamer, Windows integration, and voice STT settings live here; Quest-only UI/input
+/// preferences are persisted locally on the headset in `overlay_prefs.json`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct OverlayHostConfig {
-    pub dominant_hand: DominantHand,
-    pub right_click_mode: RightClickMode,
-    pub reduced_motion: bool,
-    pub pointer_smoothing: f32,
-    pub scroll_speed: f32,
-    pub glance_sensitivity: GlanceSensitivity,
-    pub wrist_scale: f32,
-    /// Local offset (meters) of the wrist watch from the host wrist grip pose (right-handed X).
-    pub wrist_offset: [f32; 3],
-    /// Prevents accidentally grabbing and moving the wrist watch once positioned.
-    pub wrist_pos_locked: bool,
-    pub orientation_mode: OrientationMode,
-    pub default_curved: bool,
-    pub default_width_m: f32,
     pub max_fps: u32,
     /// Target video bitrate for the overlay stream in Mbps (configurable from ALVR Dashboard).
     pub bitrate_mbps: u32,
@@ -430,14 +418,8 @@ pub struct OverlayHostConfig {
     pub use_optimal_resolution: bool,
     /// Target Windows primary monitor resolution used when `use_optimal_resolution` is enabled.
     pub optimal_resolution: UVec2,
-    pub keyboard_mode: KeyboardMode,
-    pub keyboard_layout: KeyboardLayout,
-    pub keyboard_scale: f32,
-    pub keyboard_auto_hide: bool,
+    /// Forwards Windows toast notifications into VR.
     pub notifications_enabled: bool,
-    pub notification_scale: f32,
-    pub notification_pos: NotifPosition,
-    pub low_battery_warn_pct: u8,
     /// Opt-in voice dictation switch. Defaults to `false`; nothing is ever downloaded until enabled
     /// and a model is explicitly downloaded by the user.
     pub voice_enabled: bool,
@@ -448,39 +430,20 @@ pub struct OverlayHostConfig {
 
 impl Default for OverlayHostConfig {
     fn default() -> Self {
-        Self::new(45, true)
+        Self::new(45)
     }
 }
 
 impl OverlayHostConfig {
-    pub fn new(default_max_fps: u32, supports_cylinder: bool) -> Self {
+    pub fn new(default_max_fps: u32) -> Self {
         Self {
-            dominant_hand: DominantHand::Right,
-            right_click_mode: RightClickMode::TouchModTrigger,
-            reduced_motion: false,
-            pointer_smoothing: 0.40,
-            scroll_speed: 0.28,
-            glance_sensitivity: GlanceSensitivity::Normal,
-            wrist_scale: 1.0,
-            wrist_offset: DEFAULT_WRIST_OFFSET,
-            wrist_pos_locked: false,
-            orientation_mode: OrientationMode::Auto,
-            default_curved: supports_cylinder,
-            default_width_m: 1.35,
             max_fps: default_max_fps.clamp(30, 60),
             bitrate_mbps: 40,
             max_atlas_resolution: UVec2::new(3840, 2160),
             pre_encode_sharpening: 0.50,
             use_optimal_resolution: false,
             optimal_resolution: UVec2::new(1920, 1080),
-            keyboard_mode: KeyboardMode::Compact,
-            keyboard_layout: KeyboardLayout::Ansi,
-            keyboard_scale: 1.0,
-            keyboard_auto_hide: true,
             notifications_enabled: true,
-            notification_scale: 1.0,
-            notification_pos: NotifPosition::TopRight,
-            low_battery_warn_pct: 20,
             voice_enabled: false,
             voice_model: None,
             voice_language: VoiceLanguage::Auto,
@@ -588,11 +551,11 @@ mod tests {
     }
 
     #[test]
-    fn host_config_defaults_to_opt_in_voice_disabled_and_compact_keyboard() {
+    fn host_config_defaults_to_opt_in_voice_disabled() {
         let cfg = OverlayHostConfig::default();
         assert!(!cfg.voice_enabled);
         assert!(cfg.voice_model.is_none());
-        assert_eq!(cfg.keyboard_mode, KeyboardMode::Compact);
-        assert_eq!(cfg.keyboard_layout, KeyboardLayout::Ansi);
+        assert_eq!(cfg.max_fps, 45);
+        assert!(cfg.notifications_enabled);
     }
 }
