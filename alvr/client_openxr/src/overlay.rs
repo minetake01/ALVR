@@ -16,8 +16,8 @@ use alvr_graphics::{
     UiRectPatch,
 };
 use alvr_overlay_client::{
-    OverlayManager, RenderOverlayPanel, RenderUiSurface, SurfaceUpload, UiSurfaceKind,
-    cylinder_central_angle, cylinder_layer_pose, laser,
+    CYLINDER_MAX_ANGLE_RAD, CYLINDER_MIN_ANGLE_RAD, OverlayManager, RenderOverlayPanel,
+    RenderUiSurface, SurfaceUpload, UiSurfaceKind, cylinder_layer_pose, cylinder_radius, laser,
     ui_widgets::{
         GLOBAL_SETTINGS_TEX_H, GLOBAL_SETTINGS_TEX_W, KEYBOARD_COMPACT_TEX_H,
         KEYBOARD_COMPACT_TEX_W, METRICS_TEX_H, METRICS_TEX_W, NOTIF_TEX_H, NOTIF_TEX_W,
@@ -607,9 +607,11 @@ impl OpenXrOverlayPipeline {
                 };
 
                 match panel.shape {
-                    OverlayShape::Cylinder { radius } if self.supports_cylinder => {
+                    OverlayShape::Cylinder { central_angle } if self.supports_cylinder => {
+                        let angle =
+                            central_angle.clamp(CYLINDER_MIN_ANGLE_RAD, CYLINDER_MAX_ANGLE_RAD);
+                        let radius = cylinder_radius(panel.size_meters.x, angle);
                         let cyl_pose = cylinder_layer_pose(panel.screen_center_pose, radius);
-                        let central_angle = cylinder_central_angle(panel.size_meters.x, radius);
                         let aspect_ratio = panel.size_meters.x / panel.size_meters.y.max(0.01);
 
                         let cyl = xr::CompositionLayerCylinderKHR::new()
@@ -618,8 +620,8 @@ impl OpenXrOverlayPipeline {
                             .eye_visibility(xr::EyeVisibility::BOTH)
                             .sub_image(sub_image)
                             .pose(crate::to_xr_pose(cyl_pose))
-                            .radius(radius.max(0.25))
-                            .central_angle(central_angle)
+                            .radius(radius)
+                            .central_angle(angle)
                             .aspect_ratio(aspect_ratio);
 
                         let cyl = if !next_ptr.is_null() {

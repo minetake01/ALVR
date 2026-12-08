@@ -1,4 +1,7 @@
-use crate::ui_canvas::{FontWeight, IconKind, Rgba, UiCanvas};
+use crate::{
+    geometry::CYLINDER_MAX_ANGLE_RAD,
+    ui_canvas::{FontWeight, IconKind, Rgba, UiCanvas},
+};
 use alvr_common::glam::{UVec2, Vec2};
 pub use alvr_overlay_protocol::{
     DominantHand, GlanceSensitivity, KeyboardLayout, KeyboardMode, NotifPosition, OrientationMode,
@@ -33,6 +36,11 @@ pub const GLOBAL_SETTINGS_TEX_W: u32 = 620;
 pub const GLOBAL_SETTINGS_TEX_H: u32 = 410;
 pub const NOTIF_TEX_W: u32 = 500;
 pub const NOTIF_TEX_H: u32 = 110;
+
+pub const PANEL_MIN_WIDTH_M: f32 = 0.40;
+pub const PANEL_MAX_WIDTH_M: f32 = 8.0;
+pub const DEFAULT_PANEL_MIN_WIDTH_M: f32 = 0.80;
+pub const DEFAULT_PANEL_MAX_WIDTH_M: f32 = 4.0;
 
 pub fn keyboard_tex_size(mode: KeyboardMode) -> UVec2 {
     match mode {
@@ -193,7 +201,7 @@ pub enum SettingsAction {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WristWatchAction {
-    ToggleMasterVisible,
+    AddPanel,
     ToggleKeyboard,
     ToggleQuickMenu,
 }
@@ -208,7 +216,7 @@ pub enum SettingsTab {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WristMenuAction {
-    OpenAddPanelPicker,
+    AddPanel,
     RecenterWorldPanels,
     ToggleMetrics,
     ToggleGlobalSettings,
@@ -456,12 +464,16 @@ pub fn build_settings_buttons(
     extras: PanelUiExtras,
 ) -> Vec<UiButton<SettingsAction>> {
     let is_curved = matches!(panel.shape, OverlayShape::Cylinder { .. });
-    let size_frac = ((panel.width_meters - 0.4) / 2.6).clamp(0.0, 1.0);
+    let size_frac =
+        ((panel.width_meters - PANEL_MIN_WIDTH_M) / (PANEL_MAX_WIDTH_M - PANEL_MIN_WIDTH_M))
+            .clamp(0.0, 1.0);
     let opac_frac = ((panel.opacity - 0.25) / 0.75).clamp(0.0, 1.0);
     let bright_frac = ((extras.brightness - 0.4) / 0.6).clamp(0.0, 1.0);
     let curve_frac = match panel.shape {
         OverlayShape::Quad => 0.0,
-        OverlayShape::Cylinder { radius } => ((4.5 - radius) / 3.7).clamp(0.05, 1.0),
+        OverlayShape::Cylinder { central_angle } => {
+            (central_angle / CYLINDER_MAX_ANGLE_RAD).clamp(0.05, 1.0)
+        }
     };
 
     let mut out = Vec::with_capacity(12);
@@ -757,20 +769,20 @@ pub fn render_panel_settings(
 // ---------------------------------------------------------------------------
 
 pub fn build_wrist_watch_buttons(
-    visible_master: bool,
+    can_add_panel: bool,
     keyboard_open: bool,
     quick_menu_open: bool,
 ) -> Vec<UiButton<WristWatchAction>> {
     vec![
         UiButton::icon_btn(
             [0.47, 0.17, 0.625, 0.83],
-            IconKind::Layers,
-            if visible_master {
-                ButtonStyle::Active
-            } else {
+            IconKind::Plus,
+            if can_add_panel {
                 ButtonStyle::Normal
+            } else {
+                ButtonStyle::Subtle
             },
-            WristWatchAction::ToggleMasterVisible,
+            WristWatchAction::AddPanel,
         ),
         UiButton::icon_btn(
             [0.642, 0.17, 0.797, 0.83],
@@ -884,7 +896,7 @@ pub fn build_wrist_menu_buttons(
             icon: Some(IconKind::Plus),
             style: ButtonStyle::Normal,
             slider_value: None,
-            action: WristMenuAction::OpenAddPanelPicker,
+            action: WristMenuAction::AddPanel,
         },
         UiButton {
             rect_uv: [0.188, 0.06, 0.336, 0.34],
@@ -2538,7 +2550,9 @@ pub fn build_global_settings_buttons(
         }
         SettingsTab::Display => {
             let wrist_frac = ((prefs.wrist_scale - 0.80) / 0.50).clamp(0.0, 1.0);
-            let width_frac = ((prefs.default_width_m - 0.80) / 1.40).clamp(0.0, 1.0);
+            let width_frac = ((prefs.default_width_m - DEFAULT_PANEL_MIN_WIDTH_M)
+                / (DEFAULT_PANEL_MAX_WIDTH_M - DEFAULT_PANEL_MIN_WIDTH_M))
+                .clamp(0.0, 1.0);
             buttons.extend([
                 // Left Col: Wrist Glance Angle
                 UiButton::simple(

@@ -49,7 +49,6 @@ pub enum IconKind {
     Plus,
     Recenter,
     Keyboard,
-    Layers,
     Audio,
     AudioMuted,
     MoreDots,
@@ -673,11 +672,6 @@ impl UiCanvas {
                     p.fill_dot(kx, 12.5, 1.0);
                 }
                 p.line(7.5, 15.8, 16.5, 15.8);
-            }
-            IconKind::Layers => {
-                p.polyline(&[(12.0, 3.0), (21.0, 7.8), (12.0, 12.6), (3.0, 7.8), (12.0, 3.0)]);
-                p.polyline(&[(3.0, 12.5), (12.0, 17.3), (21.0, 12.5)]);
-                p.polyline(&[(3.0, 16.5), (12.0, 21.3), (21.0, 16.5)]);
             }
             IconKind::Audio => {
                 p.polyline(&[

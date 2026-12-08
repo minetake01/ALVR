@@ -13,8 +13,8 @@ use alvr_common::{
     info,
 };
 use alvr_overlay_client::{
-    HandOverlayInput, SurfaceUpload, UiSurfaceKind, cylinder_central_angle, cylinder_layer_pose,
-    laser,
+    CYLINDER_MAX_ANGLE_RAD, CYLINDER_MIN_ANGLE_RAD, HandOverlayInput, SurfaceUpload,
+    UiSurfaceKind, cylinder_layer_pose, cylinder_radius, laser,
 };
 use alvr_overlay_protocol::OverlayShape;
 use openxr as xr;
@@ -565,7 +565,10 @@ pub fn run(options: Options, quit: Arc<AtomicBool>) -> Result<()> {
                         },
                     });
                 match panel.shape {
-                    OverlayShape::Cylinder { radius } if supports_cylinder => {
+                    OverlayShape::Cylinder { central_angle } if supports_cylinder => {
+                        let angle =
+                            central_angle.clamp(CYLINDER_MIN_ANGLE_RAD, CYLINDER_MAX_ANGLE_RAD);
+                        let radius = cylinder_radius(panel.size_meters.x, angle);
                         order.push((true, cylinders.len()));
                         cylinders.push(
                             xr::CompositionLayerCylinderKHR::new()
@@ -576,8 +579,8 @@ pub fn run(options: Options, quit: Arc<AtomicBool>) -> Result<()> {
                                     panel.screen_center_pose,
                                     radius,
                                 )))
-                                .radius(radius.max(0.25))
-                                .central_angle(cylinder_central_angle(panel.size_meters.x, radius))
+                                .radius(radius)
+                                .central_angle(angle)
                                 .aspect_ratio(panel.size_meters.x / panel.size_meters.y.max(0.01)),
                         );
                     }

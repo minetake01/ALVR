@@ -84,9 +84,10 @@ pub enum OverlayAnchor {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub enum OverlayShape {
     Quad,
-    /// Curved cylindrical screen. Runtimes without `XR_KHR_composition_layer_cylinder`
-    /// render this panel as a flat Quad using the same width/height.
-    Cylinder { radius: f32 },
+    /// Curved cylindrical screen parameterized by its horizontal arc angle in radians.
+    /// Runtimes without `XR_KHR_composition_layer_cylinder` render this panel as a flat Quad
+    /// using the same width/height.
+    Cylinder { central_angle: f32 },
 }
 
 /// Per-panel spatial and visual configuration (persisted on client/session).

@@ -72,9 +72,18 @@ pub fn cylinder_layer_pose(screen_center_pose: Pose, radius: f32) -> Pose {
     }
 }
 
-/// Computes the central angle (radians) of a cylindrical overlay layer.
-pub fn cylinder_central_angle(width_meters: f32, radius: f32) -> f32 {
-    (width_meters / radius.max(0.25)).clamp(0.05, std::f32::consts::PI * 1.5)
+/// Minimum horizontal arc angle (radians) for a curved panel; below this it snaps to flat `Quad`.
+pub const CYLINDER_MIN_ANGLE_RAD: f32 = 0.08;
+/// Comfortable default horizontal arc angle (~32°).
+pub const CYLINDER_DEFAULT_ANGLE_RAD: f32 = 0.56;
+/// Maximum horizontal arc angle (~70°) to prevent excessive wrap-around distortion.
+pub const CYLINDER_MAX_ANGLE_RAD: f32 = 1.22;
+
+/// Computes the cylinder radius (meters) for a panel of `width_meters` and `central_angle` (rad),
+/// keeping visual curvature consistent regardless of panel width.
+pub fn cylinder_radius(width_meters: f32, central_angle: f32) -> f32 {
+    let angle = central_angle.clamp(CYLINDER_MIN_ANGLE_RAD, CYLINDER_MAX_ANGLE_RAD);
+    (width_meters.max(0.1) / angle).max(0.25)
 }
 
 /// Intersects `ray` with a flat quad centered at `panel_pose` (local XY plane, facing `+Z`).
@@ -116,9 +125,10 @@ pub fn intersect_ray_cylinder(
     ray: Ray,
     screen_center_pose: Pose,
     size_meters: Vec2,
-    radius: f32,
+    central_angle: f32,
 ) -> Option<HitResult> {
-    let radius = radius.max(0.25);
+    let angle = central_angle.clamp(CYLINDER_MIN_ANGLE_RAD, CYLINDER_MAX_ANGLE_RAD);
+    let radius = cylinder_radius(size_meters.x, angle);
     let cyl_pose = cylinder_layer_pose(screen_center_pose, radius);
     let inv_rot = cyl_pose.orientation.inverse();
     let o = inv_rot * (ray.origin - cyl_pose.position);
@@ -139,7 +149,7 @@ pub fn intersect_ray_cylinder(
     let sqrt_disc = disc.sqrt();
     let t_candidates = [(-b - sqrt_disc) / (2.0 * a), (-b + sqrt_disc) / (2.0 * a)];
 
-    let half_angle = cylinder_central_angle(size_meters.x, radius) * 0.5;
+    let half_angle = angle * 0.5;
     let half_h = size_meters.y * 0.5;
 
     let mut best: Option<HitResult> = None;
@@ -180,8 +190,8 @@ pub fn intersect_ray_panel(
     supports_cylinder: bool,
 ) -> Option<HitResult> {
     match shape {
-        OverlayShape::Cylinder { radius } if supports_cylinder => {
-            intersect_ray_cylinder(ray, screen_center_pose, size_meters, radius)
+        OverlayShape::Cylinder { central_angle } if supports_cylinder => {
+            intersect_ray_cylinder(ray, screen_center_pose, size_meters, central_angle)
         }
         _ => intersect_ray_quad(ray, screen_center_pose, size_meters),
     }
@@ -387,14 +397,14 @@ mod tests {
             position: Vec3::new(0.0, 1.5, -1.5),
         };
         let size = Vec2::new(1.6, 0.9);
-        let radius = 1.5;
+        let central_angle = 1.6 / 1.5; // radius = 1.5 m
 
         // Center ray hits exact screen center at z = -1.5
         let center_ray = Ray {
             origin: Vec3::new(0.0, 1.5, 0.0),
             dir: Vec3::NEG_Z,
         };
-        let hit = intersect_ray_cylinder(center_ray, panel, size, radius).unwrap();
+        let hit = intersect_ray_cylinder(center_ray, panel, size, central_angle).unwrap();
         assert!((hit.distance - 1.5).abs() < 1e-3);
         assert!((hit.uv.x - 0.5).abs() < 1e-3);
         assert!((hit.uv.y - 0.5).abs() < 1e-3);
@@ -404,7 +414,7 @@ mod tests {
             origin: Vec3::new(0.0, 1.5, 0.0),
             dir: Vec3::new(0.4, 0.0, -1.0).normalize(),
         };
-        let right_hit = intersect_ray_cylinder(right_ray, panel, size, radius).unwrap();
+        let right_hit = intersect_ray_cylinder(right_ray, panel, size, central_angle).unwrap();
         assert!(right_hit.uv.x > 0.7 && right_hit.uv.x < 1.0);
         assert!((right_hit.uv.y - 0.5).abs() < 1e-3);
     }
