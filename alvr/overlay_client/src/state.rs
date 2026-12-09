@@ -1809,11 +1809,14 @@ impl OverlayManager {
                 _ => None,
             };
 
-            // Desktop / window panels
+            // Desktop / window panels. View-only panels (`!interactive`) stay pass-through when
+            // the overlay is hidden (pinned in-game), but remain raycastable while the overlay is
+            // visible so the user can still refocus them, move the toolbar back, grab/reposition
+            // them, or disable View Only without forwarding desktop pointer input.
             for panel in self
                 .panels
                 .iter()
-                .filter(|p| self.panel_want_shown(p) && p.interactive)
+                .filter(|p| self.panel_want_shown(p) && (p.interactive || self.visible))
             {
                 // Attached UI surfaces (Toolbar / PanelSettings / SourcePicker) always draw on top
                 // of their owning panel; never let a curved panel steal raycast hits from them.
@@ -1925,15 +1928,40 @@ impl OverlayManager {
                     }
                 }
                 Some(RayTarget::Panel(overlay_id, world_pose, hit)) => {
+                    let interactive = self
+                        .panels
+                        .iter()
+                        .find(|p| p.id == overlay_id)
+                        .is_some_and(|p| p.interactive);
+                    if !interactive {
+                        if let Some(btn) = self.active_mouse_btn[hand_idx].take()
+                            && let Some((prev_id, prev_hit)) = self.hovered_panel[hand_idx]
+                        {
+                            self.pending_packets.push(OverlayClientPacket::Pointer(
+                                OverlayPointerEvent::Button {
+                                    overlay_id: prev_id,
+                                    uv: prev_hit.uv,
+                                    button: btn,
+                                    pressed: false,
+                                },
+                            ));
+                        }
+                        self.click_anchor[hand_idx] = None;
+                        self.last_sent_panel_uv[hand_idx] = None;
+                    }
                     captured[hand_idx] = true;
                     self.focused_panel = Some(overlay_id);
                     self.hovered_ui[hand_idx] = None;
                     self.hovered_panel[hand_idx] = Some((overlay_id, hit));
-                    self.active_lasers[hand_idx] = Some(LaserVisual {
-                        origin: raw_ray.origin,
-                        target: hit.world_point,
-                        press_t,
-                    });
+                    self.active_lasers[hand_idx] = if interactive {
+                        Some(LaserVisual {
+                            origin: raw_ray.origin,
+                            target: hit.world_point,
+                            press_t,
+                        })
+                    } else {
+                        None
+                    };
 
                     let move_locked = self.extras_for(overlay_id).move_locked;
                     if hand.grab_held && self.grab.is_none() && !move_locked {
@@ -1954,133 +1982,145 @@ impl OverlayManager {
                         });
                         self.emit_feedback(UiFeedbackCue::GrabStart, Some(side));
                     } else if self.grab.as_ref().is_none_or(|g| g.hand != side) {
-                        // Click-lock micro-drag deadzone: prevents trigger-pull tremor from
-                        // turning clicks on small desktop controls into accidental micro-drags.
-                        let src_res = self.source_resolution_for(overlay_id);
-                        let effective_uv = if primary_now && !primary_just_pressed {
-                            if let Some((anc_id, anc_uv, drag_unlocked)) =
-                                &mut self.click_anchor[hand_idx]
-                                && *anc_id == overlay_id
-                            {
-                                if !*drag_unlocked && smooth_strength > 0.01 {
-                                    let delta_px = ((hit.uv - *anc_uv)
-                                        * Vec2::new(src_res.x as f32, src_res.y as f32))
-                                    .length();
-                                    let deadzone_px = 4.0 + 8.0 * smooth_strength;
-                                    if delta_px >= deadzone_px {
-                                        *drag_unlocked = true;
+                        if !interactive {
+                            if primary_just_pressed && self.has_panel_popover_open() {
+                                self.close_panel_popovers();
+                                self.emit_feedback(UiFeedbackCue::ToggleOff, Some(side));
+                            }
+                        } else {
+                            // Click-lock micro-drag deadzone: prevents trigger-pull tremor from
+                            // turning clicks on small desktop controls into accidental micro-drags.
+                            let src_res = self.source_resolution_for(overlay_id);
+                            let effective_uv = if primary_now && !primary_just_pressed {
+                                if let Some((anc_id, anc_uv, drag_unlocked)) =
+                                    &mut self.click_anchor[hand_idx]
+                                    && *anc_id == overlay_id
+                                {
+                                    if !*drag_unlocked && smooth_strength > 0.01 {
+                                        let delta_px = ((hit.uv - *anc_uv)
+                                            * Vec2::new(src_res.x as f32, src_res.y as f32))
+                                        .length();
+                                        let deadzone_px = 4.0 + 8.0 * smooth_strength;
+                                        if delta_px >= deadzone_px {
+                                            *drag_unlocked = true;
+                                        }
                                     }
-                                }
-                                if *drag_unlocked || smooth_strength <= 0.01 {
-                                    hit.uv
+                                    if *drag_unlocked || smooth_strength <= 0.01 {
+                                        hit.uv
+                                    } else {
+                                        *anc_uv
+                                    }
                                 } else {
-                                    *anc_uv
+                                    hit.uv
                                 }
                             } else {
                                 hit.uv
-                            }
-                        } else {
-                            hit.uv
-                        };
+                            };
 
-                        let should_send_move = match self.last_sent_panel_uv[hand_idx] {
-                            Some((prev_id, prev_uv))
-                                if prev_id == overlay_id
-                                    && (effective_uv - prev_uv).length_squared() < 1e-8 =>
-                            {
-                                false
+                            let should_send_move = match self.last_sent_panel_uv[hand_idx] {
+                                Some((prev_id, prev_uv))
+                                    if prev_id == overlay_id
+                                        && (effective_uv - prev_uv).length_squared() < 1e-8 =>
+                                {
+                                    false
+                                }
+                                _ => true,
+                            };
+                            if should_send_move {
+                                self.last_sent_panel_uv[hand_idx] =
+                                    Some((overlay_id, effective_uv));
+                                self.pending_packets.push(OverlayClientPacket::Pointer(
+                                    OverlayPointerEvent::Move {
+                                        overlay_id,
+                                        uv: effective_uv,
+                                    },
+                                ));
                             }
-                            _ => true,
-                        };
-                        if should_send_move {
-                            self.last_sent_panel_uv[hand_idx] = Some((overlay_id, effective_uv));
-                            self.pending_packets.push(OverlayClientPacket::Pointer(
-                                OverlayPointerEvent::Move {
-                                    overlay_id,
-                                    uv: effective_uv,
-                                },
-                            ));
-                        }
 
-                        // Trigger click with Right-Click Modifier (Touch A/X + Trigger or Click A/X + Trigger).
-                        // If a toolbar popover (PanelSettings / SourcePicker) is open, clicking the
-                        // panel dismisses the popover and consumes the click so it does not fire an
-                        // unintended desktop click behind it.
-                        if primary_just_pressed {
-                            if self.has_panel_popover_open() {
-                                self.close_panel_popovers();
-                                self.emit_feedback(UiFeedbackCue::ToggleOff, Some(side));
-                            } else {
-                                let use_right = match self.prefs.right_click_mode {
-                                    RightClickMode::TouchModTrigger => hand.right_click_touch_mod,
-                                    RightClickMode::ClickModTrigger => hand.right_click_press_mod,
-                                    RightClickMode::DirectSecondary => false,
-                                };
-                                let btn = if use_right {
-                                    MouseButton::Right
+                            // Trigger click with Right-Click Modifier (Touch A/X + Trigger or Click A/X + Trigger).
+                            // If a toolbar popover (PanelSettings / SourcePicker) is open, clicking the
+                            // panel dismisses the popover and consumes the click so it does not fire an
+                            // unintended desktop click behind it.
+                            if primary_just_pressed {
+                                if self.has_panel_popover_open() {
+                                    self.close_panel_popovers();
+                                    self.emit_feedback(UiFeedbackCue::ToggleOff, Some(side));
                                 } else {
-                                    MouseButton::Left
-                                };
-                                self.active_mouse_btn[hand_idx] = Some(btn);
-                                self.click_anchor[hand_idx] = Some((overlay_id, hit.uv, false));
+                                    let use_right = match self.prefs.right_click_mode {
+                                        RightClickMode::TouchModTrigger => {
+                                            hand.right_click_touch_mod
+                                        }
+                                        RightClickMode::ClickModTrigger => {
+                                            hand.right_click_press_mod
+                                        }
+                                        RightClickMode::DirectSecondary => false,
+                                    };
+                                    let btn = if use_right {
+                                        MouseButton::Right
+                                    } else {
+                                        MouseButton::Left
+                                    };
+                                    self.active_mouse_btn[hand_idx] = Some(btn);
+                                    self.click_anchor[hand_idx] = Some((overlay_id, hit.uv, false));
+                                    self.pending_packets.push(OverlayClientPacket::Pointer(
+                                        OverlayPointerEvent::Button {
+                                            overlay_id,
+                                            uv: hit.uv,
+                                            button: btn,
+                                            pressed: true,
+                                        },
+                                    ));
+                                    self.emit_feedback(UiFeedbackCue::PanelClick, Some(side));
+                                }
+                            } else if !primary_now && self.prev_primary[hand_idx] {
+                                if let Some(btn) = self.active_mouse_btn[hand_idx].take() {
+                                    let release_uv = match self.click_anchor[hand_idx].take() {
+                                        Some((anc_id, anc_uv, false))
+                                            if anc_id == overlay_id && smooth_strength > 0.01 =>
+                                        {
+                                            anc_uv
+                                        }
+                                        _ => hit.uv,
+                                    };
+                                    self.pending_packets.push(OverlayClientPacket::Pointer(
+                                        OverlayPointerEvent::Button {
+                                            overlay_id,
+                                            uv: release_uv,
+                                            button: btn,
+                                            pressed: false,
+                                        },
+                                    ));
+                                } else {
+                                    self.click_anchor[hand_idx] = None;
+                                }
+                            }
+
+                            // Direct Secondary button (Left Y / Right B) also fires Right Click
+                            if secondary_now != self.prev_secondary[hand_idx] {
                                 self.pending_packets.push(OverlayClientPacket::Pointer(
                                     OverlayPointerEvent::Button {
                                         overlay_id,
                                         uv: hit.uv,
-                                        button: btn,
-                                        pressed: true,
+                                        button: MouseButton::Right,
+                                        pressed: secondary_now,
                                     },
                                 ));
-                                self.emit_feedback(UiFeedbackCue::PanelClick, Some(side));
+                                if secondary_now {
+                                    self.emit_feedback(UiFeedbackCue::PanelClick, Some(side));
+                                }
                             }
-                        } else if !primary_now && self.prev_primary[hand_idx] {
-                            if let Some(btn) = self.active_mouse_btn[hand_idx].take() {
-                                let release_uv = match self.click_anchor[hand_idx].take() {
-                                    Some((anc_id, anc_uv, false))
-                                        if anc_id == overlay_id && smooth_strength > 0.01 =>
-                                    {
-                                        anc_uv
-                                    }
-                                    _ => hit.uv,
-                                };
+
+                            if hand.stick.length_squared() > 0.04 {
+                                let spd = self.prefs.scroll_speed;
                                 self.pending_packets.push(OverlayClientPacket::Pointer(
-                                    OverlayPointerEvent::Button {
+                                    OverlayPointerEvent::Scroll {
                                         overlay_id,
-                                        uv: release_uv,
-                                        button: btn,
-                                        pressed: false,
+                                        uv: hit.uv,
+                                        delta_x: hand.stick.x * spd,
+                                        delta_y: hand.stick.y * spd,
                                     },
                                 ));
-                            } else {
-                                self.click_anchor[hand_idx] = None;
                             }
-                        }
-
-                        // Direct Secondary button (Left Y / Right B) also fires Right Click
-                        if secondary_now != self.prev_secondary[hand_idx] {
-                            self.pending_packets.push(OverlayClientPacket::Pointer(
-                                OverlayPointerEvent::Button {
-                                    overlay_id,
-                                    uv: hit.uv,
-                                    button: MouseButton::Right,
-                                    pressed: secondary_now,
-                                },
-                            ));
-                            if secondary_now {
-                                self.emit_feedback(UiFeedbackCue::PanelClick, Some(side));
-                            }
-                        }
-
-                        if hand.stick.length_squared() > 0.04 {
-                            let spd = self.prefs.scroll_speed;
-                            self.pending_packets.push(OverlayClientPacket::Pointer(
-                                OverlayPointerEvent::Scroll {
-                                    overlay_id,
-                                    uv: hit.uv,
-                                    delta_x: hand.stick.x * spd,
-                                    delta_y: hand.stick.y * spd,
-                                },
-                            ));
                         }
                     }
                 }
@@ -5339,5 +5379,180 @@ mod tests {
             OverlayClientPacket::SetMetricsIntervalMs(250)
         )));
         assert_eq!(mgr.ui_buttons(UiSurfaceKind::Metrics)[0].label, "4 Hz");
+    }
+
+    #[test]
+    fn view_only_panel_stays_refocusable_when_overlay_visible_and_passthrough_when_hidden() {
+        let head = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(0.0, 1.6, 0.0),
+        };
+        let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
+        mgr.handle_server_packet(
+            OverlayServerPacket::AvailableSources(vec![CaptureSourceInfo {
+                id: CaptureSourceId::Monitor {
+                    index: 0,
+                    device_name: "DISPLAY1".into(),
+                },
+                title: "Display 1".into(),
+                resolution: UVec2::new(1920, 1080),
+                is_primary: true,
+            }]),
+            head,
+        );
+
+        // Spawn two side-by-side panels so rays to each never overlap.
+        mgr.toggle_visibility(head);
+        assert!(mgr.add_primary_panel(head));
+        assert_eq!(mgr.panels.len(), 2);
+        let panel_a = mgr.panels[0].id;
+        let panel_b = mgr.panels[1].id;
+        mgr.panels[0].local_pose = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(-1.0, 1.6, -1.5),
+        };
+        mgr.panels[1].local_pose = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(1.0, 1.6, -1.5),
+        };
+
+        let aim_at = |target: Vec3| -> Pose {
+            let origin = Vec3::new(0.0, 1.5, -0.2);
+            let dir = (target - origin).normalize();
+            Pose {
+                orientation: Quat::from_rotation_arc(Vec3::NEG_Z, dir),
+                position: origin,
+            }
+        };
+        let hand_aiming_at = |target: Vec3, primary: bool, grab: bool, stick: Vec2| HandOverlayInput {
+            aim_pose: Some(aim_at(target)),
+            primary_click: primary,
+            primary_trigger: if primary { 1.0 } else { 0.0 },
+            grab_held: grab,
+            stick,
+            ..Default::default()
+        };
+
+        // 1. Set Panel A to View Only + Pinned, then move toolbar focus to Panel B.
+        mgr.execute_settings_action(SettingsAction::ToggleBlockInput(panel_a), head);
+        mgr.execute_settings_action(SettingsAction::TogglePin(panel_a), head);
+        assert!(!mgr.panels[0].interactive);
+
+        let t0 = Instant::now();
+        mgr.update_interaction(
+            t0,
+            head,
+            [
+                HandOverlayInput::default(),
+                hand_aiming_at(mgr.panels[1].local_pose.position, false, false, Vec2::ZERO),
+            ],
+            vec![],
+            |_| None,
+        );
+        assert_eq!(
+            mgr.toolbar_pose_for_focused(head, None, None).map(|tb| tb.panel_id),
+            Some(panel_b),
+            "toolbar should move to Panel B when aiming at Panel B"
+        );
+
+        // 2. Aim back at View Only Panel A while overlay is visible:
+        //    toolbar returns to Panel A, but clicks & scroll must NOT emit desktop pointer packets.
+        let (_, pkts_view_only) = mgr.update_interaction(
+            t0 + Duration::from_millis(16),
+            head,
+            [
+                HandOverlayInput::default(),
+                hand_aiming_at(
+                    mgr.panels[0].local_pose.position,
+                    true,
+                    false,
+                    Vec2::new(0.0, 0.8),
+                ),
+            ],
+            vec![],
+            |_| None,
+        );
+        assert_eq!(
+            mgr.toolbar_pose_for_focused(head, None, None).map(|tb| tb.panel_id),
+            Some(panel_a),
+            "aiming at a View Only panel while overlay is visible must move the toolbar back to it"
+        );
+        assert!(
+            mgr.active_lasers[1].is_none(),
+            "View Only panel must not display a laser line"
+        );
+        assert!(
+            !pkts_view_only
+                .iter()
+                .any(|p| matches!(p, OverlayClientPacket::Pointer(_))),
+            "View Only panel must not forward desktop pointer events, got: {pkts_view_only:?}"
+        );
+
+        // 3. Clicking View Only Panel A while its settings popover is open dismisses the popover.
+        mgr.execute_toolbar_action(ToolbarAction::ToggleSettings(panel_a), head);
+        assert_eq!(mgr.settings_panel, Some(panel_a));
+        // Release trigger first, then press again.
+        mgr.update_interaction(
+            t0 + Duration::from_millis(32),
+            head,
+            [
+                HandOverlayInput::default(),
+                hand_aiming_at(mgr.panels[0].local_pose.position, false, false, Vec2::ZERO),
+            ],
+            vec![],
+            |_| None,
+        );
+        mgr.update_interaction(
+            t0 + Duration::from_millis(48),
+            head,
+            [
+                HandOverlayInput::default(),
+                hand_aiming_at(mgr.panels[0].local_pose.position, true, false, Vec2::ZERO),
+            ],
+            vec![],
+            |_| None,
+        );
+        assert_eq!(
+            mgr.settings_panel, None,
+            "clicking a View Only panel should still dismiss open panel popovers"
+        );
+
+        // 4. Grabbing a View Only panel while overlay is visible still works when not move-locked.
+        mgr.update_interaction(
+            t0 + Duration::from_millis(64),
+            head,
+            [
+                HandOverlayInput::default(),
+                hand_aiming_at(mgr.panels[0].local_pose.position, false, true, Vec2::ZERO),
+            ],
+            vec![],
+            |_| None,
+        );
+        assert!(
+            matches!(mgr.grab.as_ref().map(|g| g.target), Some(GrabTarget::Panel(id)) if id == panel_a),
+            "View Only panel should remain grabbable while overlay is visible"
+        );
+
+        // 5. Hide overlay: pinned View Only Panel A must become completely pass-through.
+        mgr.toggle_visibility(head);
+        assert!(!mgr.is_visible());
+        let (_, pkts_hidden) = mgr.update_interaction(
+            t0 + Duration::from_millis(80),
+            head,
+            [
+                HandOverlayInput::default(),
+                hand_aiming_at(mgr.panels[0].local_pose.position, true, true, Vec2::ZERO),
+            ],
+            vec![],
+            |_| None,
+        );
+        assert!(mgr.active_lasers[1].is_none());
+        assert!(mgr.hovered_panel[1].is_none());
+        assert!(mgr.grab.is_none());
+        assert!(
+            !pkts_hidden
+                .iter()
+                .any(|p| matches!(p, OverlayClientPacket::Pointer(_)))
+        );
     }
 }
