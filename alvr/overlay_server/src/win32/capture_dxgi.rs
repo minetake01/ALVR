@@ -256,6 +256,7 @@ pub struct DxgiCaptureBackend {
     active_tiles: Vec<ActiveMonitorTile>,
     active_wgc_tiles: Vec<ActiveWgcWindowTile>,
     source_rects: HashMap<CaptureSourceId, (i32, i32, u32, u32)>,
+    force_composite_once: bool,
 }
 
 // Exclusively owned by OverlayServerRuntime worker thread.
@@ -290,6 +291,7 @@ impl DxgiCaptureBackend {
             active_tiles: Vec::new(),
             active_wgc_tiles: Vec::new(),
             source_rects: HashMap::new(),
+            force_composite_once: false,
         };
 
         backend.refresh_monitors()?;
@@ -617,7 +619,7 @@ impl CaptureBackend for DxgiCaptureBackend {
                 title: m.title.clone(),
                 resolution: m.resolution(),
                 is_primary: m.is_primary,
-                monitor_resolution: None,
+                scale_state: None,
             })
             .collect();
         sources.extend(enumerate_capturable_windows());
@@ -636,7 +638,11 @@ impl CaptureBackend for DxgiCaptureBackend {
     fn configure_atlas(&mut self, layout: &AtlasLayout) -> Result<()> {
         self.refresh_monitors()?;
         self.ensure_atlas_texture(layout.atlas_resolution)?;
-        self.clear_atlas();
+        // Preserve live WGC window sessions across atlas reconfigurations (e.g. window resizes)
+        // so the capture doesn't drop to black while waiting for a fresh frame.
+        let mut prev_wgc = std::mem::take(&mut self.active_wgc_tiles);
+        self.active_tiles.clear();
+        let mut reused_wgc_with_frame = false;
 
         let setup_res: Result<()> = (|| {
             for tile in &layout.tiles {
@@ -693,7 +699,16 @@ impl CaptureBackend for DxgiCaptureBackend {
                     }
                     CaptureSourceId::Window { hwnd } => {
                         let wgc_tile =
-                            ActiveWgcWindowTile::new(&self.nv_device, *hwnd, tile.atlas_rect)?;
+                            if let Some(pos) = prev_wgc.iter().position(|t| t.hwnd == *hwnd) {
+                                let mut existing = prev_wgc.swap_remove(pos);
+                                existing.atlas_rect = tile.atlas_rect;
+                                if existing.nvidia_source_srv.is_some() {
+                                    reused_wgc_with_frame = true;
+                                }
+                                existing
+                            } else {
+                                ActiveWgcWindowTile::new(&self.nv_device, *hwnd, tile.atlas_rect)?
+                            };
                         self.active_wgc_tiles.push(wgc_tile);
                     }
                 }
@@ -712,11 +727,12 @@ impl CaptureBackend for DxgiCaptureBackend {
                     .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
             }
         }
+        self.force_composite_once = reused_wgc_with_frame;
         Ok(())
     }
 
     fn acquire_and_composite(&mut self, timeout_ms: u32) -> Result<bool> {
-        let mut any_dirty = false;
+        let mut any_dirty = std::mem::take(&mut self.force_composite_once);
         let per_tile_timeout = if self.active_tiles.len() <= 1 {
             timeout_ms
         } else {

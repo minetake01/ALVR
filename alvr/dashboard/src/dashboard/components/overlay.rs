@@ -1,7 +1,7 @@
 use alvr_common::{glam::UVec2, parking_lot::Mutex};
 use alvr_gui_common::theme;
 use alvr_overlay_protocol::{
-    CUSTOM_PPD_RANGE, OverlayHostConfig, VoiceLanguage, VoiceModelEngine, VoiceModelId,
+    OverlayHostConfig, VoiceLanguage, VoiceModelEngine, VoiceModelId,
 };
 use alvr_overlay_server::{
     display_mode::{
@@ -304,95 +304,50 @@ impl OverlayTab {
                             .min_by_key(|r| (r.x, r.y));
                         let mut refresh_needed = false;
 
-                        ui.label("Resolution");
+                        ui.label("Display Scale");
                         ui.horizontal_wrapped(|ui| {
-                            let mut shown_off = false;
-                            let value = if any_available {
-                                &mut self.config.auto_apply_optimized_resolution
-                            } else {
-                                &mut shown_off
-                            };
-                            let resp = ui.add_enabled(
-                                any_available,
-                                egui::Checkbox::new(value, "Use Optimized Resolution"),
-                            );
-                            changed |= resp.changed();
-                            if any_available {
-                                resp.on_hover_text(
-                                    "Re-applies each monitor's optimized resolution when a \
-                                     headset connects and restores the original on disconnect. \
-                                     Turning this off restores all monitors immediately.",
-                                );
-                            } else if let Some(needed) = smallest_blocked {
-                                resp.on_disabled_hover_text(format!(
-                                    "Higher monitor resolutions exist (from {}x{}) but exceed \
-                                     the Max Atlas Resolution.",
-                                    needed.x, needed.y
-                                ));
-                                match ATLAS_RESOLUTION_PRESETS
-                                    .iter()
-                                    .find(|(r, _)| r.x >= needed.x && r.y >= needed.y)
-                                {
-                                    Some(&(preset, label)) => {
-                                        ui.label(
-                                            RichText::new("Max Atlas Resolution is too low.")
-                                                .size(12.0)
-                                                .color(theme::KO_RED),
-                                        );
-                                        if ui
+                            changed |= ui
+                                .checkbox(
+                                    &mut self.config.auto_apply_display_scale,
+                                    "Re-apply VR scale on connect",
+                                )
+                                .on_hover_text(
+                                    "Re-applies each monitor's display scale (OS DPI / higher \
+                                     resolution) set in the VR panel settings when a headset \
+                                     connects, and restores the original on disconnect. Turning \
+                                     this off restores all monitors immediately.",
+                                )
+                                .changed();
+                            if !any_available {
+                                if let Some(needed) = smallest_blocked {
+                                    if let Some(&(preset, label)) = ATLAS_RESOLUTION_PRESETS
+                                        .iter()
+                                        .find(|(r, _)| r.x >= needed.x && r.y >= needed.y)
+                                        && ui
                                             .button(format!("Set Max Atlas to {label}"))
-                                            .clicked()
-                                        {
-                                            self.config.max_atlas_resolution = preset;
-                                            changed = true;
-                                            refresh_needed = true;
-                                        }
-                                    }
-                                    None => {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "Next mode ({}x{}) exceeds Max Atlas Resolution. \
-                                                 Choose a smaller DSR factor.",
+                                            .on_hover_text(format!(
+                                                "Higher monitor resolutions exist (from {}x{}) \
+                                                 above the current Max Atlas Resolution.",
                                                 needed.x, needed.y
                                             ))
-                                            .size(12.0)
-                                            .color(theme::KO_RED),
-                                        );
-                                        self.nvidia_control_panel_button(ui);
+                                            .clicked()
+                                    {
+                                        self.config.max_atlas_resolution = preset;
+                                        changed = true;
+                                        refresh_needed = true;
                                     }
+                                } else {
+                                    self.nvidia_control_panel_button(ui);
                                 }
-                            } else {
-                                resp.on_disabled_hover_text(
-                                    "No connected monitor has a higher resolution to switch \
-                                     to. Enable DSR / DLDSR in the NVIDIA Control Panel \
-                                     (Manage 3D settings → DSR - Factors), then click \
-                                     Refresh.",
-                                );
-                                self.nvidia_control_panel_button(ui);
                             }
                             if ui
                                 .button("Refresh")
-                                .on_hover_text("Re-check connected monitors' resolutions.")
+                                .on_hover_text("Re-check connected monitors' resolutions and DPI.")
                                 .clicked()
                             {
                                 refresh_needed = true;
                             }
                         });
-                        ui.end_row();
-
-                        ui.label("OS Scaling (DPI)");
-                        changed |= ui
-                            .checkbox(
-                                &mut self.config.auto_adjust_dpi_scaling,
-                                "Auto-adjust with resolution",
-                            )
-                            .on_hover_text(
-                                "Temporarily scales Windows text/UI size (to the nearest 25% \
-                                 step) proportionally when ALVR changes monitor resolution, so \
-                                 physical monitors stay readable and multi-monitor scaling \
-                                 stays consistent. Restored automatically on disconnect.",
-                            )
-                            .changed();
                         ui.end_row();
 
                         if !self.monitor_statuses.is_empty() {
@@ -424,24 +379,31 @@ impl OverlayTab {
                                                     .color(theme::FG),
                                             );
 
-                                            if let Some(saved_res) = self
+                                            if let Some(saved) = self
                                                 .config
-                                                .optimized_resolutions
+                                                .saved_monitor_scales
                                                 .get(&m.device_name)
                                                 .copied()
                                             {
-                                                if saved_res != m.current_resolution {
+                                                if saved.resolution != m.current_resolution
+                                                    || saved.dpi_percent != m.dpi_percent
+                                                {
                                                     let saved_scale = if m.original_resolution.x > 0
                                                     {
-                                                        saved_res.x as f32
+                                                        saved.resolution.x as f32
                                                             / m.original_resolution.x as f32
                                                     } else {
                                                         1.0
                                                     };
+                                                    let dpi_txt = saved
+                                                        .dpi_percent
+                                                        .map_or(String::new(), |d| {
+                                                            format!(" • {d}%")
+                                                        });
                                                     ui.label(
                                                         RichText::new(format!(
-                                                            "→ {}×{} ({saved_scale:.2}x)",
-                                                            saved_res.x, saved_res.y
+                                                            "→ {}×{} ({saved_scale:.2}x){dpi_txt}",
+                                                            saved.resolution.x, saved.resolution.y
                                                         ))
                                                         .size(11.5)
                                                         .color(theme::FG),
@@ -450,14 +412,14 @@ impl OverlayTab {
                                                 if ui
                                                     .small_button("Reset")
                                                     .on_hover_text(
-                                                        "Forget this monitor's optimized \
-                                                         resolution and restore it immediately \
-                                                         if connected.",
+                                                        "Forget this monitor's saved display \
+                                                         scale and restore it immediately if \
+                                                         connected.",
                                                     )
                                                     .clicked()
                                                 {
                                                     self.config
-                                                        .optimized_resolutions
+                                                        .saved_monitor_scales
                                                         .remove(&m.device_name);
                                                     changed = true;
                                                     refresh_needed = true;
@@ -473,40 +435,6 @@ impl OverlayTab {
                         if refresh_needed {
                             self.refresh_monitor_statuses();
                         }
-                    });
-
-                ui.add_space(6.0);
-                egui::CollapsingHeader::new("Advanced: Headset Pixels Per Degree")
-                    .id_salt("overlay_custom_ppd")
-                    .default_open(self.config.custom_ppd.is_some())
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(
-                                "Used by the VR toolbar's \"optimize resolution\" button to decide \
-                                 how many desktop pixels a panel can show. By default it is \
-                                 estimated from the headset model (Quest 3: 25, Quest Pro: 22, \
-                                 Quest 2 / 3S: 20).",
-                            )
-                            .size(12.0)
-                            .color(theme::FG),
-                        );
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            let mut custom = self.config.custom_ppd.is_some();
-                            if ui.checkbox(&mut custom, "Use custom PPD").changed() {
-                                self.config.custom_ppd = custom.then_some(25.0);
-                                changed = true;
-                            }
-                            if let Some(ppd) = &mut self.config.custom_ppd {
-                                changed |= ui
-                                    .add(
-                                        Slider::new(ppd, CUSTOM_PPD_RANGE)
-                                            .step_by(0.5)
-                                            .suffix(" px/°"),
-                                    )
-                                    .changed();
-                            }
-                        });
                     });
             });
 

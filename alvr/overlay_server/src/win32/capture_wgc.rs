@@ -101,7 +101,7 @@ pub fn enumerate_capturable_windows() -> Vec<CaptureSourceInfo> {
             title,
             resolution: UVec2::new(width, height),
             is_primary: false,
-            monitor_resolution: None,
+            scale_state: None,
         });
 
         BOOL(1)

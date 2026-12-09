@@ -18,8 +18,7 @@ use crate::{
         NumpadAction, OverlayHostConfig, PANEL_MAX_WIDTH_M, PANEL_MIN_WIDTH_M, PICKER_TEX_H,
         PICKER_TEX_W, PanelSliderKind, PanelUiExtras, PickerAction, RightClickMode, SETTINGS_TEX_H,
         SETTINGS_TEX_W, SettingsAction, SettingsTab, TOOLBAR_TEX_H, TOOLBAR_TEX_W, ToolbarAction,
-        ToolbarResolutionHint, UiButton, VoiceStatus, WRIST_MENU_TEX_H, WRIST_MENU_TEX_W,
-        WRIST_TEX_H, WRIST_TEX_W,
+        UiButton, VoiceStatus, WRIST_MENU_TEX_H, WRIST_MENU_TEX_W, WRIST_TEX_H, WRIST_TEX_W,
         WristMenuAction, WristWatchAction, build_global_settings_buttons, build_keyboard_buttons,
         build_metrics_buttons, build_numpad_buttons, build_picker_buttons, build_settings_buttons,
         build_toolbar_buttons, build_wrist_menu_buttons, build_wrist_watch_buttons,
@@ -38,7 +37,7 @@ use alvr_overlay_protocol::{
     AtlasLayout, AtlasRect, CaptureSourceId, CaptureSourceInfo, DEFAULT_WRIST_OFFSET,
     HostNotification, HostSystemStatus, MouseButton, OverlayAnchor, OverlayClientPacket, OverlayId,
     OverlayKeyEvent, OverlayPanelConfig, OverlayPointerEvent, OverlayServerPacket, OverlayShape,
-    StreamMetricsSnapshot, optimal_desktop_width, pick_optimal_resolution,
+    ScaleStepDirection, SourceScaleState, StreamMetricsSnapshot,
 };
 use alvr_packets::ButtonEntry;
 use std::{
@@ -500,17 +499,8 @@ pub struct OverlayManager {
     last_error: Option<String>,
     layout_feedback: Option<(Instant, LayoutSlotFeedback)>,
     global_slider_dirty: bool,
-    /// Estimated headset angular resolution, for the toolbar resolution optimization hint.
-    headset_ppd: f32,
-    /// Suppresses resolution hints while a resolution change/restore request is in flight.
-    resolution_request_pending: bool,
-    /// Debounced per-frame resolution action for the focused panel's toolbar.
-    toolbar_resolution_hint: Option<ToolbarResolutionHint>,
-    /// Context `(panel_id, source_id, current_resolution)` for which `toolbar_resolution_hint`
-    /// was last computed; changes bypass debounce for snappy source/resolution transitions.
-    toolbar_hint_context: Option<(OverlayId, CaptureSourceId, UVec2)>,
-    /// Pending hint change waiting for `RESOLUTION_HINT_DEBOUNCE` to prevent head-movement flicker.
-    pending_toolbar_hint: Option<(Option<ToolbarResolutionHint>, Instant)>,
+    /// Suppresses duplicate scale requests while a host scale/resize change is in flight.
+    scale_request_pending: bool,
 }
 
 impl OverlayManager {
@@ -650,192 +640,16 @@ impl OverlayManager {
             last_error: None,
             layout_feedback: None,
             global_slider_dirty: false,
-            headset_ppd: 20.0,
-            resolution_request_pending: false,
-            toolbar_resolution_hint: None,
-            toolbar_hint_context: None,
-            pending_toolbar_hint: None,
+            scale_request_pending: false,
         }
     }
 
-    /// Sets the built-in per-device PPD estimate (overridden by `OverlayHostConfig::custom_ppd`).
-    pub fn set_headset_ppd(&mut self, ppd: f32) {
-        if ppd.is_finite() && ppd > 0.0 {
-            self.headset_ppd = ppd;
-        }
-    }
-
-    fn effective_ppd(&self) -> f32 {
-        self.host_config
-            .custom_ppd
-            .filter(|p| alvr_overlay_protocol::CUSTOM_PPD_RANGE.contains(p))
-            .unwrap_or(self.headset_ppd)
-    }
-
-    /// Returns the monitor `device_name` if `panel` displays a monitor whose resolution is
-    /// currently modified from its original baseline (so it can be restored).
-    fn restore_monitor_device_for(&self, panel: &OverlayPanelConfig) -> Option<String> {
-        let CaptureSourceId::Monitor { device_name, .. } = &panel.source_id else {
-            return None;
-        };
-        let source = self
-            .available_sources
+    /// Returns the display-scale adjustment state reported by the host for `panel`'s source.
+    fn scale_state_for(&self, panel: &OverlayPanelConfig) -> Option<SourceScaleState> {
+        self.available_sources
             .iter()
-            .find(|s| s.id == panel.source_id)?;
-        let res_state = source.monitor_resolution.as_ref()?;
-        (source.resolution != res_state.original_resolution).then(|| device_name.clone())
-    }
-
-    /// Computes the desired toolbar resolution hint (Optimize / Restore / None) for `panel`
-    /// with directional hysteresis, without applying time debounce.
-    fn compute_resolution_hint(
-        &self,
-        panel: &OverlayPanelConfig,
-        head_pose: Pose,
-    ) -> Option<ToolbarResolutionHint> {
-        if self.resolution_request_pending {
-            return None;
-        }
-        let CaptureSourceId::Monitor { device_name, .. } = &panel.source_id else {
-            return None;
-        };
-        let source = self
-            .available_sources
-            .iter()
-            .find(|s| s.id == panel.source_id)?;
-        let res_state = source.monitor_resolution.as_ref()?;
-        let current = source.resolution;
-        let original = res_state.original_resolution;
-        if current.x == 0 || original.x == 0 {
-            return None;
-        }
-        let is_modified = current != original;
-
-        let panel_pose = resolve_panel_world_pose(
-            panel.anchor,
-            panel.local_pose,
-            head_pose,
-            None,
-            None,
-        )
-        .unwrap_or(panel.local_pose);
-        let distance = panel_pose.position.distance(head_pose.position);
-        let needed = optimal_desktop_width(
-            self.effective_ppd(),
-            panel.width_meters,
-            distance,
-            panel.shape,
-        );
-
-        let desired = pick_optimal_resolution(
-            &res_state.available_resolutions,
-            original,
-            needed,
-            self.max_atlas_resolution,
-        );
-
-        let already_optimizing_same = matches!(
-            &self.toolbar_resolution_hint,
-            Some(ToolbarResolutionHint::Optimize { device_name: d, .. }) if d == device_name
-        );
-
-        if let Some(target) = desired
-            && target != current
-        {
-            let should_suggest = if target.x > current.x {
-                let threshold = if already_optimizing_same { 1.03 } else { 1.12 };
-                needed as f32 > current.x as f32 * threshold
-            } else {
-                // Downscaling toward a lower mode (bounded below by original): require a clear
-                // margin below the lower mode's width to avoid oscillating at mode boundaries.
-                let threshold = if already_optimizing_same { 0.98 } else { 0.90 };
-                needed as f32 <= target.x as f32 * threshold
-            };
-            if should_suggest {
-                return Some(ToolbarResolutionHint::Optimize {
-                    device_name: device_name.clone(),
-                    target_width: needed,
-                });
-            }
-        }
-
-        if is_modified {
-            Some(ToolbarResolutionHint::Restore {
-                device_name: device_name.clone(),
-            })
-        } else {
-            None
-        }
-    }
-
-    /// Recomputes the toolbar resolution hint for the focused panel with time debouncing so
-    /// casual head movements don't flicker the toolbar layout. Source switches and resolution
-    /// changes apply immediately.
-    fn update_toolbar_resolution_hint_at(&mut self, head_pose: Pose, now: Instant) {
-        const RESOLUTION_HINT_DEBOUNCE: Duration = Duration::from_millis(850);
-
-        let id = self.focused_panel.or_else(|| self.panels.first().map(|p| p.id));
-        let Some(panel) = id.and_then(|id| self.panels.iter().find(|p| p.id == id)) else {
-            self.toolbar_resolution_hint = None;
-            self.toolbar_hint_context = None;
-            self.pending_toolbar_hint = None;
-            return;
-        };
-
-        let current_res = self
-            .available_sources
-            .iter()
-            .find(|s| s.id == panel.source_id)
-            .map_or(UVec2::ZERO, |s| s.resolution);
-        let context = (panel.id, panel.source_id.clone(), current_res);
-        let candidate = self.compute_resolution_hint(panel, head_pose);
-
-        if self.toolbar_hint_context.as_ref() != Some(&context) {
-            self.toolbar_hint_context = Some(context);
-            self.toolbar_resolution_hint = candidate;
-            self.pending_toolbar_hint = None;
-            return;
-        }
-
-        if Self::same_resolution_hint_kind(&candidate, &self.toolbar_resolution_hint) {
-            // Keep target_width fresh while staying in the same visual state.
-            self.toolbar_resolution_hint = candidate;
-            self.pending_toolbar_hint = None;
-            return;
-        }
-
-        match &mut self.pending_toolbar_hint {
-            Some((pending_hint, since))
-                if Self::same_resolution_hint_kind(pending_hint, &candidate) =>
-            {
-                *pending_hint = candidate;
-                if now.saturating_duration_since(*since) >= RESOLUTION_HINT_DEBOUNCE {
-                    self.toolbar_resolution_hint = pending_hint.clone();
-                    self.pending_toolbar_hint = None;
-                }
-            }
-            _ => {
-                self.pending_toolbar_hint = Some((candidate, now));
-            }
-        }
-    }
-
-    fn same_resolution_hint_kind(
-        a: &Option<ToolbarResolutionHint>,
-        b: &Option<ToolbarResolutionHint>,
-    ) -> bool {
-        match (a, b) {
-            (None, None) => true,
-            (
-                Some(ToolbarResolutionHint::Optimize { device_name: da, .. }),
-                Some(ToolbarResolutionHint::Optimize { device_name: db, .. }),
-            ) => da == db,
-            (
-                Some(ToolbarResolutionHint::Restore { device_name: da }),
-                Some(ToolbarResolutionHint::Restore { device_name: db }),
-            ) => da == db,
-            _ => false,
-        }
+            .find(|s| s.id == panel.source_id)?
+            .scale_state
     }
 
     pub fn is_visible(&self) -> bool {
@@ -1152,8 +966,8 @@ impl OverlayManager {
     pub fn handle_server_packet(&mut self, packet: OverlayServerPacket, head_pose: Pose) {
         match packet {
             OverlayServerPacket::AvailableSources(sources) => {
-                // The host answers a resolution request with fresh sources (changed or not).
-                self.resolution_request_pending = false;
+                // The host answers scale/resize requests with fresh sources.
+                self.scale_request_pending = false;
                 self.available_sources = sources;
                 if self.visible && self.panels.is_empty() {
                     self.add_primary_panel(head_pose);
@@ -1207,7 +1021,7 @@ impl OverlayManager {
                 }
             }
             OverlayServerPacket::Error(msg) => {
-                self.resolution_request_pending = false;
+                self.scale_request_pending = false;
                 self.last_error = Some(msg);
             }
             OverlayServerPacket::DecoderConfig(_) => {}
@@ -2477,7 +2291,6 @@ impl OverlayManager {
                     &tag,
                     extras.pinned,
                     self.settings_panel == Some(panel_id),
-                    self.toolbar_resolution_hint.as_ref(),
                 );
                 let (idx, action) = hit_test_buttons(&buttons, uv)?;
                 if clicked {
@@ -2490,8 +2303,8 @@ impl OverlayManager {
                 let panel_id = self.settings_panel?;
                 let panel = self.panels.iter().find(|p| p.id == panel_id)?.clone();
                 let extras = self.extras_for(panel_id);
-                let restore_dev = self.restore_monitor_device_for(&panel);
-                let buttons = build_settings_buttons(&panel, extras, restore_dev.as_deref());
+                let scale_state = self.scale_state_for(&panel);
+                let buttons = build_settings_buttons(&panel, extras, scale_state);
                 let (idx, action) = hit_test_buttons(&buttons, uv)?;
                 match action {
                     SettingsAction::DragSlider(id, slider_kind) => {
@@ -2734,18 +2547,17 @@ impl OverlayManager {
                     &tag,
                     self.extras_for(panel.id).pinned,
                     self.settings_panel == Some(panel.id),
-                    self.toolbar_resolution_hint.as_ref(),
                 ))
             }
             UiSurfaceKind::PanelSettings => self
                 .settings_panel
                 .and_then(|id| self.panels.iter().find(|p| p.id == id))
                 .map(|panel| {
-                    let restore_dev = self.restore_monitor_device_for(panel);
+                    let scale_state = self.scale_state_for(panel);
                     collect(&build_settings_buttons(
                         panel,
                         self.extras_for(panel.id),
-                        restore_dev.as_deref(),
+                        scale_state,
                     ))
                 })
                 .unwrap_or_default(),
@@ -2808,29 +2620,6 @@ impl OverlayManager {
                         .push(OverlayClientPacket::RequestSources);
                     UiFeedbackCue::ToggleOn
                 }
-            }
-            ToolbarAction::OptimizeResolution {
-                device_name,
-                target_width,
-            } => {
-                self.resolution_request_pending = true;
-                self.toolbar_resolution_hint = None;
-                self.pending_toolbar_hint = None;
-                self.pending_packets
-                    .push(OverlayClientPacket::SetMonitorResolution {
-                        device_name,
-                        target_width,
-                        max_resolution: self.max_atlas_resolution,
-                    });
-                UiFeedbackCue::ToggleOn
-            }
-            ToolbarAction::RestoreResolution { device_name } => {
-                self.resolution_request_pending = true;
-                self.toolbar_resolution_hint = None;
-                self.pending_toolbar_hint = None;
-                self.pending_packets
-                    .push(OverlayClientPacket::RestoreMonitorResolution { device_name });
-                UiFeedbackCue::ToggleOff
             }
             ToolbarAction::ToggleSettings(id) => {
                 if self.settings_panel == Some(id) {
@@ -2951,13 +2740,46 @@ impl OverlayManager {
                 UiFeedbackCue::Click
             }
             SettingsAction::DragSlider(_, _) => UiFeedbackCue::Click,
-            SettingsAction::RestoreResolution { device_name } => {
-                self.resolution_request_pending = true;
-                self.toolbar_resolution_hint = None;
-                self.pending_toolbar_hint = None;
-                self.pending_packets
-                    .push(OverlayClientPacket::RestoreMonitorResolution { device_name });
-                UiFeedbackCue::ToggleOff
+            SettingsAction::AdjustScale(id, direction) => {
+                if self.scale_request_pending {
+                    return UiFeedbackCue::Click;
+                }
+                if let Some(panel) = self.panels.iter().find(|p| p.id == id)
+                    && let Some(st) = self.scale_state_for(panel)
+                {
+                    let allowed = match direction {
+                        ScaleStepDirection::Decrease => st.can_decrease,
+                        ScaleStepDirection::Increase => st.can_increase,
+                    };
+                    if allowed {
+                        self.scale_request_pending = true;
+                        self.pending_packets
+                            .push(OverlayClientPacket::AdjustSourceScale {
+                                source_id: panel.source_id.clone(),
+                                direction,
+                                max_resolution: self.max_atlas_resolution,
+                            });
+                        return UiFeedbackCue::ToggleOn;
+                    }
+                }
+                UiFeedbackCue::Click
+            }
+            SettingsAction::RestoreScale(id) => {
+                if self.scale_request_pending {
+                    return UiFeedbackCue::Click;
+                }
+                if let Some(panel) = self.panels.iter().find(|p| p.id == id)
+                    && let Some(st) = self.scale_state_for(panel)
+                    && st.is_modified
+                {
+                    self.scale_request_pending = true;
+                    self.pending_packets
+                        .push(OverlayClientPacket::RestoreSourceScale {
+                            source_id: panel.source_id.clone(),
+                        });
+                    return UiFeedbackCue::ToggleOff;
+                }
+                UiFeedbackCue::Click
             }
         }
     }
@@ -3654,7 +3476,6 @@ impl OverlayManager {
         };
 
         // 1. Panel Control Rail
-        self.update_toolbar_resolution_hint_at(head_pose, now);
         let rail_info = self.toolbar_pose_for_focused(head_pose, left_wrist, right_wrist);
         if let Some(tb) = rail_info {
             self.last_ui_poses.insert(UiSurfaceKind::Toolbar, tb.pose);
@@ -3679,19 +3500,12 @@ impl OverlayManager {
                 let extras = self.extras_for(panel_id);
                 let settings_open = self.settings_panel == Some(panel_id);
                 let hovered = hover_for(UiSurfaceKind::Toolbar);
-                let hint = self.toolbar_resolution_hint.as_ref();
-                let hint_kind = match hint {
-                    None => 0u64,
-                    Some(ToolbarResolutionHint::Optimize { .. }) => 1,
-                    Some(ToolbarResolutionHint::Restore { .. }) => 2,
-                };
                 let sig = hash_values(&[
                     panel.id.0 as u64,
                     hash_str(&title),
                     hash_str(&tag),
                     extras.pinned as u64,
                     settings_open as u64,
-                    hint_kind,
                     hover_sig(hovered),
                 ]);
                 if sig != self.last_toolbar_sig {
@@ -3702,7 +3516,6 @@ impl OverlayManager {
                         &tag,
                         extras.pinned,
                         settings_open,
-                        hint,
                     );
                     Some(render_toolbar(&buttons, hovered))
                 } else {
@@ -3753,7 +3566,13 @@ impl OverlayManager {
                     OverlayShape::Quad => 0u64,
                     OverlayShape::Cylinder { central_angle } => (central_angle * 100.0) as u64,
                 };
-                let restore_dev = self.restore_monitor_device_for(panel);
+                let scale_state = self.scale_state_for(panel);
+                let scale_sig = scale_state.map_or(0u64, |s| {
+                    ((s.scale_percent as u64) << 4)
+                        | ((s.can_decrease as u64) << 2)
+                        | ((s.can_increase as u64) << 1)
+                        | (s.is_modified as u64)
+                });
                 let sig = hash_values(&[
                     panel.id.0 as u64,
                     extras.pinned as u64,
@@ -3764,12 +3583,12 @@ impl OverlayManager {
                     (panel.width_meters * 100.0) as u64,
                     (panel.opacity * 100.0) as u64,
                     curve_bucket,
-                    restore_dev.is_some() as u64,
+                    scale_sig,
                     hover_sig(hovered),
                 ]);
                 if sig != self.last_settings_sig {
                     self.last_settings_sig = sig;
-                    let buttons = build_settings_buttons(panel, extras, restore_dev.as_deref());
+                    let buttons = build_settings_buttons(panel, extras, scale_state);
                     Some(render_panel_settings(&buttons, hovered))
                 } else {
                     None
@@ -4284,234 +4103,79 @@ fn hash_str(s: &str) -> u64 {
 mod tests {
     use super::*;
     use crate::ui_widgets::KeyboardLayout;
-    use alvr_overlay_protocol::{AtlasTileLayout, CaptureSourceId, MonitorResolutionState};
-
-    fn monitor_source(
-        index: u32,
-        device_name: &str,
-        current: UVec2,
-        original: UVec2,
-        available: Vec<UVec2>,
-        is_primary: bool,
-    ) -> CaptureSourceInfo {
-        CaptureSourceInfo {
-            id: CaptureSourceId::Monitor {
-                index,
-                device_name: device_name.into(),
-            },
-            title: format!("Display {}", index + 1),
-            resolution: current,
-            is_primary,
-            monitor_resolution: Some(MonitorResolutionState {
-                original_resolution: original,
-                available_resolutions: available,
-            }),
-        }
-    }
-
-    fn primary_sources(width: u32, height: u32) -> OverlayServerPacket {
-        OverlayServerPacket::AvailableSources(vec![monitor_source(
-            0,
-            r"\\.\DISPLAY1",
-            UVec2::new(width, height),
-            UVec2::new(1920, 1080),
-            vec![
-                UVec2::new(1920, 1080),
-                UVec2::new(2560, 1440),
-                UVec2::new(3840, 2160),
-            ],
-            true,
-        )])
-    }
+    use alvr_overlay_protocol::{AtlasTileLayout, CaptureSourceId};
 
     #[test]
-    fn resolution_hint_supports_debounce_upscale_downscale_and_restore() {
+    fn panel_settings_scale_controls_work_for_monitors_and_windows() {
         let head = Pose {
             orientation: Quat::IDENTITY,
             position: Vec3::new(0.0, 1.6, 0.0),
         };
-        let t0 = Instant::now();
         let mut mgr = OverlayManager::new(true, UVec2::new(3840, 2160), 60, None);
-        mgr.set_headset_ppd(25.0); // Quest 3
-        mgr.handle_server_packet(primary_sources(1920, 1080), head);
-        assert!(mgr.add_primary_panel(head));
-
-        // Default panel (1.35 m at 1.35 m) needs ~1660 px -> 1080p is adequate, no button.
-        mgr.update_toolbar_resolution_hint_at(head, t0);
-        assert_eq!(mgr.toolbar_resolution_hint, None);
-
-        // Enlarge panel to 2.5 m: debounced initially, then appears after 1 s.
-        mgr.panels[0].width_meters = 2.5;
-        mgr.update_toolbar_resolution_hint_at(head, t0 + Duration::from_millis(100));
-        assert_eq!(mgr.toolbar_resolution_hint, None);
-        mgr.update_toolbar_resolution_hint_at(head, t0 + Duration::from_millis(1000));
-        let target_width = match &mgr.toolbar_resolution_hint {
-            Some(ToolbarResolutionHint::Optimize {
-                device_name,
-                target_width,
-            }) => {
-                assert_eq!(device_name, r"\\.\DISPLAY1");
-                *target_width
-            }
-            other => panic!("expected Optimize hint, got {other:?}"),
-        };
-        assert!(target_width > 1920 * 11 / 10, "{target_width}");
-
-        // Pressing it sends SetMonitorResolution and hides the button while pending.
-        mgr.pending_packets.clear();
-        mgr.execute_toolbar_action(
-            ToolbarAction::OptimizeResolution {
-                device_name: r"\\.\DISPLAY1".into(),
-                target_width,
-            },
-            head,
-        );
-        assert!(mgr.pending_packets.contains(&OverlayClientPacket::SetMonitorResolution {
+        let mon_id = CaptureSourceId::Monitor {
+            index: 0,
             device_name: r"\\.\DISPLAY1".into(),
-            target_width,
-            max_resolution: UVec2::new(3840, 2160),
-        }));
-        mgr.update_toolbar_resolution_hint_at(head, t0 + Duration::from_millis(1100));
-        assert_eq!(mgr.toolbar_resolution_hint, None);
-
-        // Host reports 4K (modified from 1080p baseline) -> immediately switches to Restore.
-        mgr.handle_server_packet(primary_sources(3840, 2160), head);
-        mgr.update_toolbar_resolution_hint_at(head, t0 + Duration::from_millis(1200));
-        assert_eq!(
-            mgr.toolbar_resolution_hint,
-            Some(ToolbarResolutionHint::Restore {
-                device_name: r"\\.\DISPLAY1".into(),
-            })
-        );
-
-        // Shrink the panel back to 1.0 m -> after debounce, suggests optimizing down.
-        mgr.panels[0].width_meters = 1.0;
-        mgr.update_toolbar_resolution_hint_at(head, t0 + Duration::from_millis(1300));
-        mgr.update_toolbar_resolution_hint_at(head, t0 + Duration::from_millis(2300));
-        assert!(matches!(
-            mgr.toolbar_resolution_hint,
-            Some(ToolbarResolutionHint::Optimize { .. })
-        ));
-
-        // Restoring directly from PanelSettings sends RestoreMonitorResolution.
-        mgr.pending_packets.clear();
-        mgr.execute_settings_action(
-            SettingsAction::RestoreResolution {
-                device_name: r"\\.\DISPLAY1".into(),
-            },
-            head,
-        );
-        assert!(mgr.pending_packets.contains(&OverlayClientPacket::RestoreMonitorResolution {
-            device_name: r"\\.\DISPLAY1".into(),
-        }));
-    }
-
-    #[test]
-    fn resolution_hint_supports_secondary_monitors_and_skips_when_no_higher_mode() {
-        let head = Pose {
-            orientation: Quat::IDENTITY,
-            position: Vec3::new(0.0, 1.6, 0.0),
         };
-        let t0 = Instant::now();
-        let mut mgr = OverlayManager::new(true, UVec2::new(3840, 2160), 60, None);
-        mgr.set_headset_ppd(25.0);
-
-        // Monitor with no higher mode -> never suggests optimize, even for huge panels.
+        let win_id = CaptureSourceId::Window { hwnd: 0x1234 };
         mgr.handle_server_packet(
             OverlayServerPacket::AvailableSources(vec![
-                monitor_source(
-                    0,
-                    r"\\.\DISPLAY1",
-                    UVec2::new(1920, 1080),
-                    UVec2::new(1920, 1080),
-                    vec![UVec2::new(1920, 1080)],
-                    true,
-                ),
-                monitor_source(
-                    1,
-                    r"\\.\DISPLAY2",
-                    UVec2::new(1920, 1080),
-                    UVec2::new(1920, 1080),
-                    vec![UVec2::new(1920, 1080), UVec2::new(2560, 1440)],
-                    false,
-                ),
+                CaptureSourceInfo {
+                    id: mon_id.clone(),
+                    title: "Display 1".into(),
+                    resolution: UVec2::new(1920, 1080),
+                    is_primary: true,
+                    scale_state: Some(SourceScaleState {
+                        scale_percent: 100,
+                        can_decrease: true,
+                        can_increase: true,
+                        is_modified: false,
+                    }),
+                },
+                CaptureSourceInfo {
+                    id: win_id.clone(),
+                    title: "Editor".into(),
+                    resolution: UVec2::new(1280, 720),
+                    is_primary: false,
+                    scale_state: Some(SourceScaleState {
+                        scale_percent: 80,
+                        can_decrease: true,
+                        can_increase: true,
+                        is_modified: true,
+                    }),
+                },
             ]),
             head,
         );
         assert!(mgr.add_primary_panel(head));
-        mgr.panels[0].width_meters = 3.0;
-        mgr.update_toolbar_resolution_hint_at(head, t0);
-        assert_eq!(mgr.toolbar_resolution_hint, None);
+        let panel_id = mgr.panels[0].id;
 
-        // Switching the same panel to secondary monitor (which has 1440p) immediately suggests Optimize.
-        mgr.panels[0].source_id = CaptureSourceId::Monitor {
-            index: 1,
-            device_name: r"\\.\DISPLAY2".into(),
-        };
-        mgr.update_toolbar_resolution_hint_at(head, t0 + Duration::from_millis(10));
-        assert!(matches!(
-            &mgr.toolbar_resolution_hint,
-            Some(ToolbarResolutionHint::Optimize { device_name, .. }) if device_name == r"\\.\DISPLAY2"
-        ));
-    }
-
-    #[test]
-    fn custom_ppd_from_host_config_overrides_estimate() {
-        let head = Pose {
-            orientation: Quat::IDENTITY,
-            position: Vec3::new(0.0, 1.6, 0.0),
-        };
-        let t0 = Instant::now();
-        let mut mgr = OverlayManager::new(true, UVec2::new(3840, 2160), 60, None);
-        mgr.set_headset_ppd(20.0);
-        mgr.handle_server_packet(primary_sources(1920, 1080), head);
-        assert!(mgr.add_primary_panel(head));
-        // Default panel at 20 PPD needs ~1330 px: no hint.
-        mgr.update_toolbar_resolution_hint_at(head, t0);
-        assert_eq!(mgr.toolbar_resolution_hint, None);
-
-        // A sharper custom PPD (e.g. a future headset) makes 1080p insufficient.
-        let mut cfg = mgr.host_config.clone();
-        cfg.custom_ppd = Some(40.0);
-        mgr.handle_server_packet(OverlayServerPacket::HostConfig(cfg.clone()), head);
-        mgr.update_toolbar_resolution_hint_at(head, t0 + Duration::from_millis(10));
-        mgr.update_toolbar_resolution_hint_at(head, t0 + Duration::from_millis(1000));
-        assert!(matches!(
-            mgr.toolbar_resolution_hint,
-            Some(ToolbarResolutionHint::Optimize { .. })
-        ));
-
-        // Out-of-range values are ignored (falls back to the estimate).
-        cfg.custom_ppd = Some(500.0);
-        mgr.handle_server_packet(OverlayServerPacket::HostConfig(cfg), head);
-        mgr.update_toolbar_resolution_hint_at(head, t0 + Duration::from_millis(1010));
-        mgr.update_toolbar_resolution_hint_at(head, t0 + Duration::from_millis(2000));
-        assert_eq!(mgr.toolbar_resolution_hint, None);
-    }
-
-    #[test]
-    fn resolution_hint_ignores_window_sources() {
-        let head = Pose {
-            orientation: Quat::IDENTITY,
-            position: Vec3::new(0.0, 1.6, 0.0),
-        };
-        let t0 = Instant::now();
-        let mut mgr = OverlayManager::new(true, UVec2::new(3840, 2160), 60, None);
-        mgr.set_headset_ppd(25.0);
-        mgr.handle_server_packet(
-            OverlayServerPacket::AvailableSources(vec![CaptureSourceInfo {
-                id: CaptureSourceId::Window { hwnd: 0x1234 },
-                title: "Notepad".into(),
-                resolution: UVec2::new(800, 600),
-                is_primary: true,
-                monitor_resolution: None,
-            }]),
+        // Decreasing monitor scale sends AdjustSourceScale(Decrease).
+        mgr.pending_packets.clear();
+        mgr.execute_settings_action(
+            SettingsAction::AdjustScale(panel_id, ScaleStepDirection::Decrease),
             head,
         );
-        assert!(mgr.add_primary_panel(head));
-        mgr.panels[0].width_meters = 4.0;
-        mgr.update_toolbar_resolution_hint_at(head, t0);
-        assert_eq!(mgr.toolbar_resolution_hint, None);
+        assert!(mgr.pending_packets.contains(&OverlayClientPacket::AdjustSourceScale {
+            source_id: mon_id.clone(),
+            direction: ScaleStepDirection::Decrease,
+            max_resolution: UVec2::new(3840, 2160),
+        }));
+
+        // Duplicate clicks while pending are ignored until AvailableSources arrives.
+        mgr.pending_packets.clear();
+        mgr.execute_settings_action(
+            SettingsAction::AdjustScale(panel_id, ScaleStepDirection::Decrease),
+            head,
+        );
+        assert!(mgr.pending_packets.is_empty());
+
+        // Switching to the modified window source allows restoring it directly.
+        mgr.scale_request_pending = false;
+        mgr.panels[0].source_id = win_id.clone();
+        mgr.execute_settings_action(SettingsAction::RestoreScale(panel_id), head);
+        assert!(mgr.pending_packets.contains(&OverlayClientPacket::RestoreSourceScale {
+            source_id: win_id,
+        }));
     }
 
     #[test]
@@ -4531,7 +4195,7 @@ mod tests {
                 title: "Display 1".into(),
                 resolution: UVec2::new(1920, 1080),
                 is_primary: true,
-                monitor_resolution: None,
+                scale_state: None,
             }]),
             head,
         );
@@ -5016,14 +4680,14 @@ mod tests {
                     title: "Display 1".into(),
                     resolution: UVec2::new(1920, 1080),
                     is_primary: true,
-                    monitor_resolution: None,
+                    scale_state: None,
                 },
                 CaptureSourceInfo {
                     id: secondary_src.clone(),
                     title: "Display 2".into(),
                     resolution: UVec2::new(1920, 1080),
                     is_primary: false,
-                    monitor_resolution: None,
+                    scale_state: None,
                 },
             ]),
             head,
@@ -5171,7 +4835,7 @@ mod tests {
                     title: "Display 1".into(),
                     resolution: UVec2::new(1920, 1080),
                     is_primary: true,
-                    monitor_resolution: None,
+                    scale_state: None,
                 }]),
                 head,
             );
@@ -5213,7 +4877,7 @@ mod tests {
                 title: "Display 1".into(),
                 resolution: UVec2::new(1920, 1080),
                 is_primary: true,
-                monitor_resolution: None,
+                scale_state: None,
             }]),
             head,
         );
@@ -5326,7 +4990,7 @@ mod tests {
                 title: "Display 1".into(),
                 resolution: UVec2::new(1920, 1080),
                 is_primary: true,
-                monitor_resolution: None,
+                scale_state: None,
             }]),
             head,
         );
@@ -5428,7 +5092,7 @@ mod tests {
                 title: "Display 1".into(),
                 resolution: UVec2::new(1920, 1080),
                 is_primary: true,
-                monitor_resolution: None,
+                scale_state: None,
             }]),
             head,
         );
@@ -5689,7 +5353,7 @@ mod tests {
                 title: "Display 1".into(),
                 resolution: UVec2::new(1920, 1080),
                 is_primary: true,
-                monitor_resolution: None,
+                scale_state: None,
             }]),
             head,
         );
@@ -5820,7 +5484,7 @@ mod tests {
                 title: "Display 1".into(),
                 resolution: UVec2::new(1920, 1080),
                 is_primary: true,
-                monitor_resolution: None,
+                scale_state: None,
             }]),
             head,
         );
@@ -5943,7 +5607,7 @@ mod tests {
                 title: "Display 1".into(),
                 resolution: UVec2::new(1920, 1080),
                 is_primary: true,
-                monitor_resolution: None,
+                scale_state: None,
             }]),
             head,
         );

@@ -160,14 +160,10 @@ fn run_worker(
     let mut pending_display_refresh = false;
     let epoch = Instant::now();
 
-    if host_cfg.auto_apply_optimized_resolution {
-        for (device_name, &saved) in &host_cfg.optimized_resolutions {
-            if let Err(e) = display_mode.apply_saved_optimized(
-                device_name,
-                saved,
-                host_cfg.auto_adjust_dpi_scaling,
-            ) {
-                let msg = format!("Applying optimized resolution for {device_name} failed: {e:#}");
+    if host_cfg.auto_apply_display_scale {
+        for (device_name, &saved) in &host_cfg.saved_monitor_scales {
+            if let Err(e) = display_mode.apply_saved_scale(device_name, saved) {
+                let msg = format!("Applying saved display scale for {device_name} failed: {e:#}");
                 error!("{msg}");
                 (callbacks.send_control)(OverlayServerPacket::Error(msg));
             }
@@ -179,7 +175,7 @@ fn run_worker(
     (callbacks.send_control)(OverlayServerPacket::VoiceStatus(last_voice_status.clone()));
 
     // Proactively send initial available monitors so client can open immediately.
-    match enumerate_enriched_sources(&mut backends, &display_mode) {
+    match enumerate_enriched_sources(&mut backends, &display_mode, max_atlas_res) {
         Ok(sources) => {
             (callbacks.send_control)(OverlayServerPacket::AvailableSources(sources));
         }
@@ -212,7 +208,7 @@ fn run_worker(
         for cmd in pending {
             match cmd {
                 OverlayClientPacket::RequestSources => {
-                    match enumerate_enriched_sources(&mut backends, &display_mode) {
+                    match enumerate_enriched_sources(&mut backends, &display_mode, max_atlas_res) {
                         Ok(sources) => {
                             (callbacks.send_control)(OverlayServerPacket::AvailableSources(sources));
                         }
@@ -410,84 +406,126 @@ fn run_worker(
                 OverlayClientPacket::SetMetricsIntervalMs(_) => {
                     // Handled directly by `alvr_server_core` StatisticsManager.
                 }
-                OverlayClientPacket::SetMonitorResolution {
-                    device_name,
-                    target_width,
+                OverlayClientPacket::AdjustSourceScale {
+                    source_id,
+                    direction,
                     max_resolution,
-                } => match display_mode.optimize_monitor(
-                    &device_name,
-                    target_width,
-                    max_resolution,
-                    host_cfg.auto_adjust_dpi_scaling,
-                ) {
-                    Ok(Some((res, is_original))) => {
-                        info!(
-                            "Adjusted monitor {} to {}x{} for a {target_width}px-wide VR panel",
-                            device_name, res.x, res.y
-                        );
-                        pending_display_refresh = true;
-                        if is_original {
-                            host_cfg.optimized_resolutions.remove(&device_name);
-                        } else {
-                            host_cfg.optimized_resolutions.insert(device_name, res);
-                        }
-                        if let Err(e) = save_host_config(&config_dir, &host_cfg) {
-                            error!("Failed to save optimized resolution: {e:#}");
-                        }
-                        last_cfg_mtime = host_config_modified_time(&config_dir);
-                        (callbacks.send_control)(OverlayServerPacket::HostConfig(
-                            host_cfg.clone(),
-                        ));
-                    }
-                    Ok(None) => {
-                        info!("Monitor {device_name} is already at the best available resolution");
-                        if let Ok(sources) =
-                            enumerate_enriched_sources(&mut backends, &display_mode)
-                        {
-                            (callbacks.send_control)(OverlayServerPacket::AvailableSources(
-                                sources,
-                            ));
-                        }
-                    }
-                    Err(e) => {
-                        let msg =
-                            format!("Adjusting resolution for {device_name} failed: {e:#}");
-                        error!("{msg}");
-                        (callbacks.send_control)(OverlayServerPacket::Error(msg));
-                    }
-                },
-                OverlayClientPacket::RestoreMonitorResolution { device_name } => {
-                    match display_mode.restore_monitor(&device_name) {
-                        Ok(changed) => {
-                            let removed =
-                                host_cfg.optimized_resolutions.remove(&device_name).is_some();
-                            if removed {
+                } => match source_id {
+                    CaptureSourceId::Monitor { device_name, .. } => {
+                        match display_mode.step_monitor(&device_name, direction, max_resolution) {
+                            Ok(Some((applied, is_original))) => {
+                                pending_display_refresh = true;
+                                if is_original {
+                                    host_cfg.saved_monitor_scales.remove(&device_name);
+                                } else {
+                                    host_cfg.saved_monitor_scales.insert(device_name, applied);
+                                }
                                 if let Err(e) = save_host_config(&config_dir, &host_cfg) {
-                                    error!("Failed to save host config after restore: {e:#}");
+                                    error!("Failed to save monitor display scale: {e:#}");
                                 }
                                 last_cfg_mtime = host_config_modified_time(&config_dir);
                                 (callbacks.send_control)(OverlayServerPacket::HostConfig(
                                     host_cfg.clone(),
                                 ));
                             }
-                            if changed {
+                            Ok(None) => {
+                                if let Ok(sources) = enumerate_enriched_sources(
+                                    &mut backends,
+                                    &display_mode,
+                                    max_atlas_res,
+                                ) {
+                                    (callbacks.send_control)(
+                                        OverlayServerPacket::AvailableSources(sources),
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                let msg =
+                                    format!("Adjusting display scale for {device_name} failed: {e:#}");
+                                error!("{msg}");
+                                (callbacks.send_control)(OverlayServerPacket::Error(msg));
+                            }
+                        }
+                    }
+                    CaptureSourceId::Window { hwnd } => {
+                        match display_mode.step_window(hwnd, direction, max_resolution) {
+                            Ok(true) => {
                                 pending_display_refresh = true;
-                            } else if let Ok(sources) =
-                                enumerate_enriched_sources(&mut backends, &display_mode)
-                            {
+                            }
+                            Ok(false) => {
+                                if let Ok(sources) = enumerate_enriched_sources(
+                                    &mut backends,
+                                    &display_mode,
+                                    max_atlas_res,
+                                ) {
+                                    (callbacks.send_control)(
+                                        OverlayServerPacket::AvailableSources(sources),
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                let msg = format!("Resizing window 0x{hwnd:X} failed: {e:#}");
+                                error!("{msg}");
+                                (callbacks.send_control)(OverlayServerPacket::Error(msg));
+                            }
+                        }
+                    }
+                },
+                OverlayClientPacket::RestoreSourceScale { source_id } => match source_id {
+                    CaptureSourceId::Monitor { device_name, .. } => {
+                        match display_mode.restore_monitor(&device_name) {
+                            Ok(changed) => {
+                                if host_cfg.saved_monitor_scales.remove(&device_name).is_some() {
+                                    if let Err(e) = save_host_config(&config_dir, &host_cfg) {
+                                        error!("Failed to save host config after restore: {e:#}");
+                                    }
+                                    last_cfg_mtime = host_config_modified_time(&config_dir);
+                                    (callbacks.send_control)(OverlayServerPacket::HostConfig(
+                                        host_cfg.clone(),
+                                    ));
+                                }
+                                if changed {
+                                    pending_display_refresh = true;
+                                } else if let Ok(sources) = enumerate_enriched_sources(
+                                    &mut backends,
+                                    &display_mode,
+                                    max_atlas_res,
+                                ) {
+                                    (callbacks.send_control)(
+                                        OverlayServerPacket::AvailableSources(sources),
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                let msg =
+                                    format!("Restoring display scale for {device_name} failed: {e:#}");
+                                error!("{msg}");
+                                (callbacks.send_control)(OverlayServerPacket::Error(msg));
+                            }
+                        }
+                    }
+                    CaptureSourceId::Window { hwnd } => match display_mode.restore_window(hwnd) {
+                        Ok(true) => {
+                            pending_display_refresh = true;
+                        }
+                        Ok(false) => {
+                            if let Ok(sources) = enumerate_enriched_sources(
+                                &mut backends,
+                                &display_mode,
+                                max_atlas_res,
+                            ) {
                                 (callbacks.send_control)(OverlayServerPacket::AvailableSources(
                                     sources,
                                 ));
                             }
                         }
                         Err(e) => {
-                            let msg =
-                                format!("Restoring resolution for {device_name} failed: {e:#}");
+                            let msg = format!("Restoring window 0x{hwnd:X} failed: {e:#}");
                             error!("{msg}");
                             (callbacks.send_control)(OverlayServerPacket::Error(msg));
                         }
-                    }
-                }
+                    },
+                },
             }
         }
 
@@ -537,36 +575,29 @@ fn run_worker(
                     let prev_res = max_atlas_res;
                     let prev_fps = max_fps;
                     let prev_sharp = host_cfg.pre_encode_sharpening;
-                    let prev_auto = host_cfg.auto_apply_optimized_resolution;
-                    let prev_dpi = host_cfg.auto_adjust_dpi_scaling;
-                    let prev_saved = host_cfg.optimized_resolutions.clone();
+                    let prev_auto = host_cfg.auto_apply_display_scale;
+                    let prev_saved = host_cfg.saved_monitor_scales.clone();
 
                     host_cfg = updated;
                     voice_ctrl.on_config_updated(&host_cfg);
 
                     let mut display_changed = false;
-                    if !host_cfg.auto_apply_optimized_resolution && prev_auto {
-                        // Turning the feature off mid-session immediately restores all monitors.
+                    if !host_cfg.auto_apply_display_scale && prev_auto {
                         match display_mode.restore_all() {
                             Ok(changed) => display_changed |= changed,
                             Err(e) => {
-                                let msg =
-                                    format!("Restoring monitor resolutions failed: {e:#}");
+                                let msg = format!("Restoring display scales failed: {e:#}");
                                 error!("{msg}");
                                 (callbacks.send_control)(OverlayServerPacket::Error(msg));
                             }
                         }
-                    } else if host_cfg.auto_apply_optimized_resolution && !prev_auto {
-                        for (device_name, &saved) in &host_cfg.optimized_resolutions {
-                            match display_mode.apply_saved_optimized(
-                                device_name,
-                                saved,
-                                host_cfg.auto_adjust_dpi_scaling,
-                            ) {
+                    } else if host_cfg.auto_apply_display_scale && !prev_auto {
+                        for (device_name, &saved) in &host_cfg.saved_monitor_scales {
+                            match display_mode.apply_saved_scale(device_name, saved) {
                                 Ok(changed) => display_changed |= changed,
                                 Err(e) => {
                                     let msg = format!(
-                                        "Applying optimized resolution for {device_name} failed: {e:#}"
+                                        "Applying saved display scale for {device_name} failed: {e:#}"
                                     );
                                     error!("{msg}");
                                     (callbacks.send_control)(OverlayServerPacket::Error(msg));
@@ -574,15 +605,13 @@ fn run_worker(
                             }
                         }
                     } else {
-                        // Any monitor removed from `optimized_resolutions` (Reset in Dashboard)
-                        // is restored immediately.
                         for device_name in prev_saved.keys() {
-                            if !host_cfg.optimized_resolutions.contains_key(device_name) {
+                            if !host_cfg.saved_monitor_scales.contains_key(device_name) {
                                 match display_mode.restore_monitor(device_name) {
                                     Ok(changed) => display_changed |= changed,
                                     Err(e) => {
                                         let msg = format!(
-                                            "Restoring resolution for {device_name} failed: {e:#}"
+                                            "Restoring display scale for {device_name} failed: {e:#}"
                                         );
                                         error!("{msg}");
                                         (callbacks.send_control)(OverlayServerPacket::Error(msg));
@@ -590,10 +619,6 @@ fn run_worker(
                                 }
                             }
                         }
-                    }
-
-                    if host_cfg.auto_adjust_dpi_scaling != prev_dpi {
-                        display_mode.sync_dpi_scaling(host_cfg.auto_adjust_dpi_scaling);
                     }
 
                     bitrate_bps = host_cfg
@@ -618,7 +643,7 @@ fn run_worker(
 
                     if display_changed
                         && let Ok(sources) =
-                            enumerate_enriched_sources(&mut backends, &display_mode)
+                            enumerate_enriched_sources(&mut backends, &display_mode, max_atlas_res)
                     {
                         (callbacks.send_control)(OverlayServerPacket::AvailableSources(sources));
                     }
@@ -758,17 +783,23 @@ fn run_worker(
 fn enumerate_enriched_sources(
     backends: &mut PlatformBackends,
     display_mode: &DisplayModeController,
+    max_atlas_res: UVec2,
 ) -> Result<Vec<CaptureSourceInfo>> {
     let mut sources = backends.capture.enumerate_sources()?;
     for src in &mut sources {
-        if let CaptureSourceId::Monitor { device_name, .. } = &src.id {
-            src.monitor_resolution = display_mode.monitor_resolution_state(device_name);
-        }
+        src.scale_state = match &src.id {
+            CaptureSourceId::Monitor { device_name, .. } => {
+                display_mode.monitor_scale_state(device_name, max_atlas_res)
+            }
+            CaptureSourceId::Window { hwnd } => {
+                display_mode.window_scale_state(*hwnd, max_atlas_res)
+            }
+        };
     }
     Ok(sources)
 }
 
-/// After a monitor resolution changed: publish new sources and re-create the capture
+/// After a monitor or window scale changed: publish new sources and re-create the capture
 /// pipeline for the active tiles at the new size.
 #[allow(clippy::too_many_arguments)]
 fn refresh_after_display_change(
@@ -786,7 +817,7 @@ fn refresh_after_display_change(
     last_csd: &mut Option<Vec<u8>>,
     callbacks: &OverlayServerCallbacks,
 ) {
-    if let Ok(sources) = enumerate_enriched_sources(backends, display_mode) {
+    if let Ok(sources) = enumerate_enriched_sources(backends, display_mode, max_atlas_res) {
         (callbacks.send_control)(OverlayServerPacket::AvailableSources(sources));
     }
     let Some(existing) = active_layout.as_ref() else {
@@ -1033,7 +1064,7 @@ mod tests {
             title: format!("Display {}", idx + 1),
             resolution: UVec2::new(1920, 1080),
             is_primary: idx == 0,
-            monitor_resolution: None,
+            scale_state: None,
         }
     }
 

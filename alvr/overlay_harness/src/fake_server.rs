@@ -20,7 +20,7 @@ pub fn sources() -> Vec<CaptureSourceInfo> {
             title: "Display 1".into(),
             resolution: UVec2::new(1920, 1080),
             is_primary: true,
-            monitor_resolution: None,
+            scale_state: None,
         },
         CaptureSourceInfo {
             id: CaptureSourceId::Monitor {
@@ -30,21 +30,21 @@ pub fn sources() -> Vec<CaptureSourceInfo> {
             title: "Display 2".into(),
             resolution: UVec2::new(1280, 1024),
             is_primary: false,
-            monitor_resolution: None,
+            scale_state: None,
         },
         CaptureSourceInfo {
             id: CaptureSourceId::Window { hwnd: 0x1001 },
             title: "メモ帳 - Notepad".into(),
             resolution: UVec2::new(960, 720),
             is_primary: false,
-            monitor_resolution: None,
+            scale_state: None,
         },
         CaptureSourceInfo {
             id: CaptureSourceId::Window { hwnd: 0x1002 },
             title: "Visual Studio Code".into(),
             resolution: UVec2::new(1600, 900),
             is_primary: false,
-            monitor_resolution: None,
+            scale_state: None,
         },
     ]
 }

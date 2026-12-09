@@ -10,7 +10,8 @@ pub use alvr_overlay_protocol::{
 };
 use alvr_overlay_protocol::{
     CaptureSourceId, CaptureSourceInfo, HostNotification, HostSystemStatus, OverlayAnchor,
-    OverlayId, OverlayPanelConfig, OverlayShape, StreamMetricsSnapshot,
+    OverlayId, OverlayPanelConfig, OverlayShape, ScaleStepDirection, SourceScaleState,
+    StreamMetricsSnapshot,
 };
 use serde::{Deserialize, Serialize};
 
@@ -262,28 +263,9 @@ impl PanelUiExtras {
     }
 }
 
-/// Optional resolution action shown on the panel toolbar.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ToolbarResolutionHint {
-    /// Adjust monitor resolution to match the current panel size/distance.
-    Optimize {
-        device_name: String,
-        target_width: u32,
-    },
-    /// Monitor is currently modified and already matches the panel; pressing restores the original.
-    Restore { device_name: String },
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolbarAction {
     OpenSourcePicker(OverlayId),
-    /// Adjust the monitor resolution so the panel uses the optimal mode for `target_width`.
-    OptimizeResolution {
-        device_name: String,
-        target_width: u32,
-    },
-    /// Restore the monitor to its original resolution (and DPI scaling).
-    RestoreResolution { device_name: String },
     ToggleSettings(OverlayId),
     ClosePanel(OverlayId),
 }
@@ -304,7 +286,8 @@ pub enum SettingsAction {
     ToggleBlockInput(OverlayId),
     SetAnchor(OverlayId, OverlayAnchor),
     DragSlider(OverlayId, PanelSliderKind),
-    RestoreResolution { device_name: String },
+    AdjustScale(OverlayId, ScaleStepDirection),
+    RestoreScale(OverlayId),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -481,52 +464,22 @@ pub fn build_toolbar_buttons(
     source_tag: &str,
     pinned: bool,
     settings_open: bool,
-    resolution_hint: Option<&ToolbarResolutionHint>,
 ) -> Vec<UiButton<ToolbarAction>> {
-    // The optional resolution button (optimize or restore) takes space from the source selector.
-    let source_right = if resolution_hint.is_some() { 0.605 } else { 0.72 };
-    let mut buttons = vec![UiButton {
-        rect_uv: [0.02, 0.14, source_right, 0.86],
-        extra_rect_uv: None,
-        label: source_title.to_owned(),
-        value_text: Some(if pinned {
-            format!("Pinned  •  {source_tag}")
-        } else {
-            source_tag.to_owned()
-        }),
-        icon: Some(IconKind::ChevronDown),
-        style: ButtonStyle::Subtle,
-        slider_value: None,
-        action: ToolbarAction::OpenSourcePicker(panel.id),
-    }];
-    match resolution_hint {
-        Some(ToolbarResolutionHint::Optimize {
-            device_name,
-            target_width,
-        }) => {
-            buttons.push(UiButton::icon_btn(
-                [0.625, 0.14, 0.725, 0.86],
-                IconKind::Resolution,
-                ButtonStyle::WarmActive,
-                ToolbarAction::OptimizeResolution {
-                    device_name: device_name.clone(),
-                    target_width: *target_width,
-                },
-            ));
-        }
-        Some(ToolbarResolutionHint::Restore { device_name }) => {
-            buttons.push(UiButton::icon_btn(
-                [0.625, 0.14, 0.725, 0.86],
-                IconKind::ResolutionRestore,
-                ButtonStyle::Active,
-                ToolbarAction::RestoreResolution {
-                    device_name: device_name.clone(),
-                },
-            ));
-        }
-        None => {}
-    }
-    buttons.extend([
+    vec![
+        UiButton {
+            rect_uv: [0.02, 0.14, 0.72, 0.86],
+            extra_rect_uv: None,
+            label: source_title.to_owned(),
+            value_text: Some(if pinned {
+                format!("Pinned  •  {source_tag}")
+            } else {
+                source_tag.to_owned()
+            }),
+            icon: Some(IconKind::ChevronDown),
+            style: ButtonStyle::Subtle,
+            slider_value: None,
+            action: ToolbarAction::OpenSourcePicker(panel.id),
+        },
         UiButton::icon_btn(
             [0.74, 0.14, 0.855, 0.86],
             IconKind::Gear,
@@ -543,8 +496,7 @@ pub fn build_toolbar_buttons(
             ButtonStyle::Danger,
             ToolbarAction::ClosePanel(panel.id),
         ),
-    ]);
-    buttons
+    ]
 }
 
 pub fn render_toolbar(
@@ -621,7 +573,7 @@ pub fn render_toolbar(
 pub fn build_settings_buttons(
     panel: &OverlayPanelConfig,
     extras: PanelUiExtras,
-    restore_monitor_device: Option<&str>,
+    scale_state: Option<SourceScaleState>,
 ) -> Vec<UiButton<SettingsAction>> {
     let is_curved = matches!(panel.shape, OverlayShape::Cylinder { .. });
     let size_frac =
@@ -782,18 +734,48 @@ pub fn build_settings_buttons(
         });
     }
 
-    if let Some(device_name) = restore_monitor_device {
+    if let Some(st) = scale_state {
         out.push(UiButton {
-            rect_uv: [0.69, 0.025, 0.97, 0.105],
+            rect_uv: [0.64, 0.025, 0.725, 0.105],
             extra_rect_uv: None,
-            label: "Reset Res".into(),
+            label: "−".into(),
             value_text: None,
-            icon: Some(IconKind::ResolutionRestore),
-            style: ButtonStyle::Active,
-            slider_value: None,
-            action: SettingsAction::RestoreResolution {
-                device_name: device_name.to_owned(),
+            icon: None,
+            style: if st.can_decrease {
+                ButtonStyle::Normal
+            } else {
+                ButtonStyle::Subtle
             },
+            slider_value: None,
+            action: SettingsAction::AdjustScale(panel.id, ScaleStepDirection::Decrease),
+        });
+        out.push(UiButton {
+            rect_uv: [0.735, 0.025, 0.875, 0.105],
+            extra_rect_uv: None,
+            label: format!("{}%", st.scale_percent),
+            value_text: None,
+            icon: None,
+            style: if st.is_modified {
+                ButtonStyle::Active
+            } else {
+                ButtonStyle::Subtle
+            },
+            slider_value: None,
+            action: SettingsAction::RestoreScale(panel.id),
+        });
+        out.push(UiButton {
+            rect_uv: [0.885, 0.025, 0.97, 0.105],
+            extra_rect_uv: None,
+            label: "+".into(),
+            value_text: None,
+            icon: None,
+            style: if st.can_increase {
+                ButtonStyle::Normal
+            } else {
+                ButtonStyle::Subtle
+            },
+            slider_value: None,
+            action: SettingsAction::AdjustScale(panel.id, ScaleStepDirection::Increase),
         });
     }
 
@@ -920,6 +902,26 @@ pub fn render_panel_settings(
                 if btn.style == ButtonStyle::Active { FontWeight::SemiBold } else { FontWeight::Medium },
                 Rgba::TEXT_PRIMARY,
                 false,
+            );
+        } else {
+            canvas.draw_text_in_rect(
+                &btn.label,
+                x + 4.0,
+                y,
+                (bw - 8.0).max(16.0),
+                bh,
+                16.5,
+                if btn.style == ButtonStyle::Active {
+                    FontWeight::SemiBold
+                } else {
+                    FontWeight::Medium
+                },
+                if btn.style == ButtonStyle::Subtle {
+                    Rgba::TEXT_MUTED
+                } else {
+                    Rgba::TEXT_PRIMARY
+                },
+                true,
             );
         }
     }
@@ -3351,61 +3353,23 @@ mod tests {
             interactive: true,
         };
 
-        let rail = build_toolbar_buttons(&panel, "Display 1", "Primary", false, false, None);
+        let rail = build_toolbar_buttons(&panel, "Display 1", "Primary", false, false);
         assert_eq!(rail.len(), 3);
         for (i, b) in rail.iter().enumerate() {
             let center = Vec2::new((b.rect_uv[0] + b.rect_uv[2]) * 0.5, (b.rect_uv[1] + b.rect_uv[3]) * 0.5);
             assert_eq!(hit_test_buttons(&rail, center).map(|(idx, _)| idx), Some(i));
         }
-        // The optimize-resolution and restore buttons appear with a hint and never overlap others.
-        let opt_hint = ToolbarResolutionHint::Optimize {
-            device_name: r"\\.\DISPLAY1".into(),
-            target_width: 2400,
-        };
-        let rail_hint = build_toolbar_buttons(
-            &panel,
-            "Display 1",
-            "Primary",
-            false,
-            false,
-            Some(&opt_hint),
-        );
-        assert_eq!(rail_hint.len(), 4);
-        assert_eq!(
-            rail_hint[1].action,
-            ToolbarAction::OptimizeResolution {
-                device_name: r"\\.\DISPLAY1".into(),
-                target_width: 2400,
-            }
-        );
-        for (i, b) in rail_hint.iter().enumerate() {
-            let center = Vec2::new((b.rect_uv[0] + b.rect_uv[2]) * 0.5, (b.rect_uv[1] + b.rect_uv[3]) * 0.5);
-            assert_eq!(hit_test_buttons(&rail_hint, center).map(|(idx, _)| idx), Some(i));
-        }
-        assert_eq!(
-            render_toolbar(&rail_hint, [Some(1), None]).len(),
-            (TOOLBAR_TEX_W * TOOLBAR_TEX_H * 4) as usize
-        );
 
-        let restore_hint = ToolbarResolutionHint::Restore {
-            device_name: r"\\.\DISPLAY1".into(),
-        };
-        let rail_restore = build_toolbar_buttons(
+        let inspector = build_settings_buttons(
             &panel,
-            "Display 1",
-            "Primary",
-            false,
-            false,
-            Some(&restore_hint),
+            PanelUiExtras::new(),
+            Some(SourceScaleState {
+                scale_percent: 75,
+                can_decrease: true,
+                can_increase: true,
+                is_modified: true,
+            }),
         );
-        assert_eq!(
-            rail_restore[1].action,
-            ToolbarAction::RestoreResolution {
-                device_name: r"\\.\DISPLAY1".into(),
-            }
-        );
-
-        let inspector = build_settings_buttons(&panel, PanelUiExtras::new(), Some(r"\\.\DISPLAY1"));
         for (i, b) in inspector.iter().enumerate() {
             let center = Vec2::new((b.rect_uv[0] + b.rect_uv[2]) * 0.5, (b.rect_uv[1] + b.rect_uv[3]) * 0.5);
             assert_eq!(hit_test_buttons(&inspector, center).map(|(idx, _)| idx), Some(i));

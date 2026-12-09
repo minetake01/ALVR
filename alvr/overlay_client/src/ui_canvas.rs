@@ -78,10 +78,6 @@ pub enum IconKind {
     CornerDownLeft,
     Shift,
     Eye,
-    /// Monitor with an upward arrow: "optimize desktop resolution".
-    Resolution,
-    /// Monitor with a downward arrow: "restore original desktop resolution".
-    ResolutionRestore,
 }
 
 static FONT_REGULAR: OnceLock<FontRef<'static>> = OnceLock::new();
@@ -796,20 +792,6 @@ impl UiCanvas {
                 p.arc(12.0, 14.2, 5.8, -18.0, 198.0);
                 p.line(12.0, 3.0, 6.6, 12.2);
                 p.line(12.0, 3.0, 17.4, 12.2);
-            }
-            IconKind::Resolution => {
-                p.stroke_rect(2.0, 3.0, 20.0, 14.0, 2.0);
-                p.line(8.0, 21.0, 16.0, 21.0);
-                p.line(12.0, 17.0, 12.0, 21.0);
-                p.line(12.0, 14.0, 12.0, 6.5);
-                p.polyline(&[(8.5, 10.0), (12.0, 6.5), (15.5, 10.0)]);
-            }
-            IconKind::ResolutionRestore => {
-                p.stroke_rect(2.0, 3.0, 20.0, 14.0, 2.0);
-                p.line(8.0, 21.0, 16.0, 21.0);
-                p.line(12.0, 17.0, 12.0, 21.0);
-                p.line(12.0, 6.5, 12.0, 14.0);
-                p.polyline(&[(8.5, 10.5), (12.0, 14.0), (15.5, 10.5)]);
             }
             IconKind::Resize => {
                 p.line(5.0, 19.0, 19.0, 5.0);
