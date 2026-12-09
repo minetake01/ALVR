@@ -77,6 +77,7 @@ pub enum IconKind {
     Backspace,
     CornerDownLeft,
     Shift,
+    Eye,
 }
 
 static FONT_REGULAR: OnceLock<FontRef<'static>> = OnceLock::new();
@@ -872,6 +873,24 @@ impl UiCanvas {
                     (4.0, 12.5),
                     (12.0, 4.0),
                 ]);
+            }
+            IconKind::Eye => {
+                p.polyline(&[
+                    (2.5, 12.0),
+                    (5.5, 8.2),
+                    (8.8, 6.3),
+                    (12.0, 5.7),
+                    (15.2, 6.3),
+                    (18.5, 8.2),
+                    (21.5, 12.0),
+                    (18.5, 15.8),
+                    (15.2, 17.7),
+                    (12.0, 18.3),
+                    (8.8, 17.7),
+                    (5.5, 15.8),
+                    (2.5, 12.0),
+                ]);
+                p.stroke_circle(12.0, 12.0, 3.0);
             }
         }
     }

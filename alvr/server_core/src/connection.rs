@@ -1452,6 +1452,14 @@ fn connection_pipeline(
                             .ok();
                     }
                     ClientControlPacket::Overlay(packet) => {
+                        if let alvr_overlay_protocol::OverlayClientPacket::SetMetricsIntervalMs(ms) =
+                            &packet
+                            && let Some(stats) = &mut *ctx.statistics_manager.write()
+                        {
+                            stats.set_overlay_metrics_interval(Duration::from_millis(u64::from(
+                                *ms,
+                            )));
+                        }
                         overlay_runtime.handle_client_packet(packet);
                     }
                     ClientControlPacket::Reserved(_) | ClientControlPacket::ReservedBuffer(_) => (),

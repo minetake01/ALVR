@@ -31,7 +31,7 @@ const MIN_OVERLAY_BITRATE_MBPS: u32 = 10;
 const MAX_OVERLAY_BITRATE_MBPS: u32 = 100;
 const DEFAULT_MAX_FPS: u32 = 60;
 const DEFAULT_MAX_ATLAS_RES: UVec2 = UVec2::new(3840, 2160);
-const SYSTEM_STATUS_INTERVAL: Duration = Duration::from_secs(2);
+const SYSTEM_STATUS_INTERVAL: Duration = Duration::from_millis(500);
 const HOST_CONFIG_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 pub struct OverlayServerCallbacks {
@@ -151,6 +151,7 @@ fn run_worker(
         .capture
         .set_sharpening(host_cfg.pre_encode_sharpening);
     let mut last_status_sent = Instant::now() - SYSTEM_STATUS_INTERVAL;
+    let mut last_sent_status: Option<alvr_overlay_protocol::HostSystemStatus> = None;
     let mut last_cfg_poll = Instant::now();
     let mut voice_ctrl = VoiceSessionController::new();
     let mut last_voice_status = voice_ctrl.current_status(&config_dir, &host_cfg);
@@ -388,6 +389,7 @@ fn run_worker(
                         error!("Overlay volume update failed: {e:#}");
                     } else {
                         let status = backends.system.query_status();
+                        last_sent_status = Some(status.clone());
                         (callbacks.send_control)(OverlayServerPacket::SystemStatus(status));
                         last_status_sent = Instant::now();
                     }
@@ -395,15 +397,21 @@ fn run_worker(
                 OverlayClientPacket::SetHandOverlayCapture { left, right } => {
                     (callbacks.on_hand_overlay_capture)(left, right);
                 }
+                OverlayClientPacket::SetMetricsIntervalMs(_) => {
+                    // Handled directly by `alvr_server_core` StatisticsManager.
+                }
             }
         }
 
         let now = Instant::now();
 
-        // Periodically publish host status (clock, battery, volume) and notifications.
+        // Periodically publish host status (clock, battery, volume) when changed, and notifications.
         if now.saturating_duration_since(last_status_sent) >= SYSTEM_STATUS_INTERVAL {
             let status = backends.system.query_status();
-            (callbacks.send_control)(OverlayServerPacket::SystemStatus(status));
+            if last_sent_status.as_ref() != Some(&status) {
+                last_sent_status = Some(status.clone());
+                (callbacks.send_control)(OverlayServerPacket::SystemStatus(status));
+            }
             last_status_sent = now;
         }
         for notif in backends.notifications.drain_notifications() {
@@ -786,6 +794,8 @@ mod tests {
                     muted: false,
                 },
                 local_time_hhmm: "00:00".into(),
+                local_time_hhmmss: "00:00:00".into(),
+                local_date: "01/01 Thu".into(),
             }
         }
         fn set_master_volume(&mut self, _: AudioDeviceVolume) -> Result<()> {

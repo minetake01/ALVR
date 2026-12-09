@@ -71,10 +71,13 @@ impl SystemStatusBackend for Win32SystemStatusBackend {
             }
         };
 
+        let now = Local::now();
         HostSystemStatus {
             pc_battery_percent,
             audio,
-            local_time_hhmm: Local::now().format("%H:%M").to_string(),
+            local_time_hhmm: now.format("%H:%M").to_string(),
+            local_time_hhmmss: now.format("%H:%M:%S").to_string(),
+            local_date: now.format("%m/%d %a").to_string(),
         }
     }
 

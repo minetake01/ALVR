@@ -540,6 +540,7 @@ impl OverlayManager {
         ui_motion.insert(UiSurfaceKind::GlobalSettings, MotionChannel::new(MotionSpec::POPOVER));
         ui_motion.insert(UiSurfaceKind::Notification, MotionChannel::new(MotionSpec::TOAST));
 
+        let initial_metrics_ms = saved_prefs.telemetry_refresh_rate.interval_ms();
         Self {
             session_start: Instant::now(),
             visible: false,
@@ -627,7 +628,10 @@ impl OverlayManager {
             active_ui_slider: [None; 2],
             active_lasers: [None; 2],
             hovered_panel: [None; 2],
-            pending_packets: vec![OverlayClientPacket::RequestSources],
+            pending_packets: vec![
+                OverlayClientPacket::RequestSources,
+                OverlayClientPacket::SetMetricsIntervalMs(initial_metrics_ms),
+            ],
             pending_feedback: Vec::new(),
             last_hover_feedback: [None; 2],
             last_slider_detent: [None; 2],
@@ -2271,6 +2275,7 @@ impl OverlayManager {
             }
             UiSurfaceKind::WristWatch => {
                 let buttons = build_wrist_watch_buttons(
+                    self.visible,
                     self.panels.len() < MAX_PANELS,
                     self.keyboard_open,
                     self.wrist_menu_open,
@@ -2278,31 +2283,37 @@ impl OverlayManager {
                 let (idx, action) = hit_test_buttons(&buttons, uv)?;
                 if clicked {
                     let cue = match action {
-                        WristWatchAction::AddPanel => {
-                            if self.add_primary_panel(head_pose) {
-                                UiFeedbackCue::Confirm
-                            } else {
-                                UiFeedbackCue::Click
+                        WristWatchAction::AddPanel => Some(if self.add_primary_panel(head_pose) {
+                            UiFeedbackCue::Confirm
+                        } else {
+                            UiFeedbackCue::Click
+                        }),
+                        WristWatchAction::ShowOverlay => {
+                            if !self.visible {
+                                self.toggle_visibility(head_pose);
                             }
+                            None
                         }
                         WristWatchAction::ToggleKeyboard => {
                             self.toggle_keyboard(head_pose);
-                            if self.keyboard_open {
+                            Some(if self.keyboard_open {
                                 UiFeedbackCue::ToggleOn
                             } else {
                                 UiFeedbackCue::ToggleOff
-                            }
+                            })
                         }
                         WristWatchAction::ToggleQuickMenu => {
                             self.wrist_menu_open = !self.wrist_menu_open;
-                            if self.wrist_menu_open {
+                            Some(if self.wrist_menu_open {
                                 UiFeedbackCue::ToggleOn
                             } else {
                                 UiFeedbackCue::ToggleOff
-                            }
+                            })
                         }
                     };
-                    self.emit_feedback(cue, Some(side));
+                    if let Some(cue) = cue {
+                        self.emit_feedback(cue, Some(side));
+                    }
                 }
                 Some(idx)
             }
@@ -2377,10 +2388,21 @@ impl OverlayManager {
                 Some(idx)
             }
             UiSurfaceKind::Metrics => {
-                let buttons = build_metrics_buttons(self.metrics_pinned);
+                let buttons =
+                    build_metrics_buttons(self.metrics_pinned, self.prefs.telemetry_refresh_rate);
                 let (idx, action) = hit_test_buttons(&buttons, uv)?;
                 if clicked {
                     let cue = match action {
+                        MetricsAction::CycleRefreshRate => {
+                            self.prefs.telemetry_refresh_rate =
+                                self.prefs.telemetry_refresh_rate.next();
+                            self.persist_prefs();
+                            self.pending_packets
+                                .push(OverlayClientPacket::SetMetricsIntervalMs(
+                                    self.prefs.telemetry_refresh_rate.interval_ms(),
+                                ));
+                            UiFeedbackCue::Click
+                        }
                         MetricsAction::TogglePin => {
                             self.metrics_pinned = !self.metrics_pinned;
                             if self.metrics_pinned {
@@ -2475,6 +2497,7 @@ impl OverlayManager {
                 .map(|panel| collect(&build_settings_buttons(panel, self.extras_for(panel.id))))
                 .unwrap_or_default(),
             UiSurfaceKind::WristWatch => collect(&build_wrist_watch_buttons(
+                self.visible,
                 self.panels.len() < MAX_PANELS,
                 self.keyboard_open,
                 self.wrist_menu_open,
@@ -2500,7 +2523,10 @@ impl OverlayManager {
                 &self.voice_status,
             )),
             UiSurfaceKind::Numpad => collect(&build_numpad_buttons(self.numpad_move_locked)),
-            UiSurfaceKind::Metrics => collect(&build_metrics_buttons(self.metrics_pinned)),
+            UiSurfaceKind::Metrics => collect(&build_metrics_buttons(
+                self.metrics_pinned,
+                self.prefs.telemetry_refresh_rate,
+            )),
             UiSurfaceKind::GlobalSettings => {
                 let slot_counts = self.layout_store.slot_panel_counts();
                 collect(&build_global_settings_buttons(
@@ -2870,6 +2896,24 @@ impl OverlayManager {
             GlobalSettingsAction::ResetWristOffset => {
                 self.prefs.wrist_offset = DEFAULT_WRIST_OFFSET;
                 prefs_changed = true;
+            }
+            GlobalSettingsAction::SetWristShowDate(enabled) => {
+                self.prefs.wrist_show_date = enabled;
+                prefs_changed = true;
+                cue = if enabled {
+                    UiFeedbackCue::ToggleOn
+                } else {
+                    UiFeedbackCue::ToggleOff
+                };
+            }
+            GlobalSettingsAction::SetWristShowSeconds(enabled) => {
+                self.prefs.wrist_show_seconds = enabled;
+                prefs_changed = true;
+                cue = if enabled {
+                    UiFeedbackCue::ToggleOn
+                } else {
+                    UiFeedbackCue::ToggleOff
+                };
             }
             GlobalSettingsAction::SetKeyboardMode(mode) => {
                 self.prefs.keyboard_mode = mode;
@@ -3467,18 +3511,33 @@ impl OverlayManager {
             let hovered = hover_for(UiSurfaceKind::WristWatch);
             let session_mins = now.saturating_duration_since(self.session_start).as_secs() / 60;
             let can_add = self.panels.len() < MAX_PANELS;
+            let time_sig = if self.prefs.wrist_show_seconds {
+                hash_str(&self.system_status.local_time_hhmmss)
+            } else {
+                hash_str(&self.system_status.local_time_hhmm)
+            };
+            let date_sig = if self.prefs.wrist_show_date {
+                hash_str(&self.system_status.local_date)
+            } else {
+                0
+            };
             let sig = hash_values(&[
+                self.visible as u64,
                 can_add as u64,
                 self.keyboard_open as u64,
                 self.wrist_menu_open as u64,
                 self.hmd_battery_percent.unwrap_or(255) as u64,
                 session_mins,
-                hash_str(&self.system_status.local_time_hhmm),
+                self.prefs.wrist_show_date as u64,
+                self.prefs.wrist_show_seconds as u64,
+                time_sig,
+                date_sig,
                 hover_sig(hovered),
             ]);
             let updated_rgba = if sig != self.last_wrist_sig {
                 self.last_wrist_sig = sig;
                 let buttons = build_wrist_watch_buttons(
+                    self.visible,
                     can_add,
                     self.keyboard_open,
                     self.wrist_menu_open,
@@ -3487,6 +3546,8 @@ impl OverlayManager {
                     &self.system_status,
                     self.hmd_battery_percent,
                     session_mins * 60,
+                    self.prefs.wrist_show_date,
+                    self.prefs.wrist_show_seconds,
                     &buttons,
                     hovered,
                 ))
@@ -3704,6 +3765,7 @@ impl OverlayManager {
                 .map_or(UVec2::ZERO, |l| l.atlas_resolution);
             let sig = hash_values(&[
                 self.metrics_pinned as u64,
+                self.prefs.telemetry_refresh_rate as u64,
                 (self.latest_metrics.total_latency_ms * 10.0) as u64,
                 (self.latest_metrics.client_fps * 10.0) as u64,
                 (self.latest_metrics.video_bitrate_mbps * 10.0) as u64,
@@ -3717,7 +3779,8 @@ impl OverlayManager {
                 self.last_metrics_sig = sig;
                 let lat_vec: Vec<f32> = self.latency_history.iter().copied().collect();
                 let fps_vec: Vec<f32> = self.fps_history.iter().copied().collect();
-                let buttons = build_metrics_buttons(self.metrics_pinned);
+                let buttons =
+                    build_metrics_buttons(self.metrics_pinned, self.prefs.telemetry_refresh_rate);
                 Some(render_metrics_panel(
                     &self.latest_metrics,
                     &lat_vec,
@@ -3770,6 +3833,8 @@ impl OverlayManager {
                 self.prefs.glance_sensitivity as u64,
                 (self.prefs.wrist_scale * 100.0) as u64,
                 self.prefs.wrist_pos_locked as u64,
+                self.prefs.wrist_show_date as u64,
+                self.prefs.wrist_show_seconds as u64,
                 self.prefs.orientation_mode as u64,
                 self.prefs.default_curved as u64,
                 (self.prefs.default_width_m * 100.0) as u64,
@@ -4423,9 +4488,10 @@ mod tests {
             head,
         );
 
-        // 1. WristWatch first button is Add (Plus icon) and spawns a primary-source panel directly
+        // 1. While hidden, WristWatch first button is ShowOverlay (Eye icon); clicking it reveals
+        // the overlay and spawns a primary-source panel when none exist, then switches to Add (Plus).
         let watch_btns = mgr.ui_buttons(UiSurfaceKind::WristWatch);
-        assert_eq!(watch_btns[0].icon.as_deref(), Some("Plus"));
+        assert_eq!(watch_btns[0].icon.as_deref(), Some("Eye"));
         let add_uv = Vec2::new(
             (watch_btns[0].rect_uv[0] + watch_btns[0].rect_uv[2]) * 0.5,
             (watch_btns[0].rect_uv[1] + watch_btns[0].rect_uv[3]) * 0.5,
@@ -4443,6 +4509,10 @@ mod tests {
         assert!(mgr.is_visible());
         assert_eq!(mgr.panels.len(), 1);
         assert_eq!(mgr.panels[0].source_id, primary_src);
+        assert_eq!(
+            mgr.ui_buttons(UiSurfaceKind::WristWatch)[0].icon.as_deref(),
+            Some("Plus")
+        );
 
         // User can then switch that panel's source via its toolbar source picker
         let panel_id = mgr.panels[0].id;
@@ -5147,5 +5217,127 @@ mod tests {
         let cue = mgr.execute_keyboard_action(KeyboardAction::VirtualKey(0x41), head);
         mgr.emit_feedback(cue, Some(HandSide::Right));
         assert!(mgr.take_feedback().is_empty());
+    }
+
+    #[test]
+    fn wrist_watch_primary_button_unhides_when_overlay_hidden_and_adds_when_visible() {
+        let head = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(0.0, 1.6, 0.0),
+        };
+        let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
+        mgr.handle_server_packet(
+            OverlayServerPacket::AvailableSources(vec![CaptureSourceInfo {
+                id: CaptureSourceId::Monitor {
+                    index: 0,
+                    device_name: "DISPLAY1".into(),
+                },
+                title: "Display 1".into(),
+                resolution: UVec2::new(1920, 1080),
+                is_primary: true,
+            }]),
+            head,
+        );
+
+        // Open overlay (spawns 1 panel), then hide it.
+        mgr.toggle_visibility(head);
+        assert!(mgr.is_visible());
+        assert_eq!(mgr.panels.len(), 1);
+        mgr.toggle_visibility(head);
+        assert!(!mgr.is_visible());
+
+        // While hidden, wrist primary button should show Eye icon and unhide without adding a panel.
+        let hidden_btns = mgr.ui_buttons(UiSurfaceKind::WristWatch);
+        assert_eq!(hidden_btns[0].icon.as_deref(), Some("Eye"));
+        let btn_uv = Vec2::new(
+            (hidden_btns[0].rect_uv[0] + hidden_btns[0].rect_uv[2]) * 0.5,
+            (hidden_btns[0].rect_uv[1] + hidden_btns[0].rect_uv[3]) * 0.5,
+        );
+        mgr.handle_ui_interaction(
+            Instant::now(),
+            1,
+            HandSide::Right,
+            UiSurfaceKind::WristWatch,
+            btn_uv,
+            true,
+            true,
+            head,
+        );
+        assert!(mgr.is_visible());
+        assert_eq!(mgr.panels.len(), 1, "unhiding must not spawn an extra panel");
+
+        // Now visible, wrist primary button switches to Plus and adds a second panel.
+        let visible_btns = mgr.ui_buttons(UiSurfaceKind::WristWatch);
+        assert_eq!(visible_btns[0].icon.as_deref(), Some("Plus"));
+        mgr.handle_ui_interaction(
+            Instant::now(),
+            1,
+            HandSide::Right,
+            UiSurfaceKind::WristWatch,
+            btn_uv,
+            true,
+            true,
+            head,
+        );
+        assert_eq!(mgr.panels.len(), 2);
+    }
+
+    #[test]
+    fn wrist_clock_date_seconds_and_telemetry_refresh_rate_controls() {
+        let head = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(0.0, 1.6, 0.0),
+        };
+        let now = Instant::now();
+        let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
+        assert!(!mgr.prefs.wrist_show_date);
+        assert!(!mgr.prefs.wrist_show_seconds);
+        assert_eq!(
+            mgr.prefs.telemetry_refresh_rate,
+            crate::ui_widgets::TelemetryRefreshRate::Hz2
+        );
+        // Initial packet queue includes default metrics interval
+        assert!(mgr.pending_packets.iter().any(|p| matches!(
+            p,
+            OverlayClientPacket::SetMetricsIntervalMs(500)
+        )));
+        mgr.pending_packets.clear();
+
+        // Toggle wrist date & seconds via GlobalSettings actions
+        mgr.execute_global_settings_action(now, GlobalSettingsAction::SetWristShowDate(true), head);
+        mgr.execute_global_settings_action(
+            now,
+            GlobalSettingsAction::SetWristShowSeconds(true),
+            head,
+        );
+        assert!(mgr.prefs.wrist_show_date);
+        assert!(mgr.prefs.wrist_show_seconds);
+
+        // Cycle telemetry refresh rate on Metrics panel header (2 Hz -> 4 Hz -> 10 Hz -> 0.5 Hz)
+        let metrics_btns = mgr.ui_buttons(UiSurfaceKind::Metrics);
+        assert_eq!(metrics_btns[0].label, "2 Hz");
+        let rate_uv = Vec2::new(
+            (metrics_btns[0].rect_uv[0] + metrics_btns[0].rect_uv[2]) * 0.5,
+            (metrics_btns[0].rect_uv[1] + metrics_btns[0].rect_uv[3]) * 0.5,
+        );
+        mgr.handle_ui_interaction(
+            now,
+            1,
+            HandSide::Right,
+            UiSurfaceKind::Metrics,
+            rate_uv,
+            true,
+            true,
+            head,
+        );
+        assert_eq!(
+            mgr.prefs.telemetry_refresh_rate,
+            crate::ui_widgets::TelemetryRefreshRate::Hz4
+        );
+        assert!(mgr.pending_packets.iter().any(|p| matches!(
+            p,
+            OverlayClientPacket::SetMetricsIntervalMs(250)
+        )));
+        assert_eq!(mgr.ui_buttons(UiSurfaceKind::Metrics)[0].label, "4 Hz");
     }
 }

@@ -7,6 +7,8 @@ use std::{
 };
 
 const FULL_REPORT_INTERVAL: Duration = Duration::from_millis(500);
+const MIN_OVERLAY_METRICS_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_OVERLAY_METRICS_INTERVAL: Duration = Duration::from_millis(5000);
 const EPS_INTERVAL: Duration = Duration::from_micros(1);
 // VSync phase sync targets a small decoder-queue safety margin so frames arrive just before
 // client xrWaitFrame without sitting in the decoder queue or missing VSync.
@@ -64,6 +66,10 @@ pub struct StatisticsManager {
     frame_interval: Duration,
     decoder_queue_ema_s: Option<f32>,
     last_throughput_directives: BitrateDirectives,
+    overlay_metrics_interval: Duration,
+    last_overlay_metrics_instant: Instant,
+    overlay_video_packets_sum: usize,
+    overlay_video_bytes_sum: usize,
     pending_overlay_metrics: Option<alvr_overlay_protocol::StreamMetricsSnapshot>,
 }
 
@@ -96,6 +102,10 @@ impl StatisticsManager {
             frame_interval: nominal_server_frame_interval,
             decoder_queue_ema_s: None,
             last_throughput_directives: BitrateDirectives::default(),
+            overlay_metrics_interval: FULL_REPORT_INTERVAL,
+            last_overlay_metrics_instant: Instant::now(),
+            overlay_video_packets_sum: 0,
+            overlay_video_bytes_sum: 0,
             pending_overlay_metrics: None,
         }
     }
@@ -152,8 +162,10 @@ impl StatisticsManager {
     ) -> Duration {
         self.video_packets_total += 1;
         self.video_packets_partial_sum += 1;
+        self.overlay_video_packets_sum += 1;
         self.video_bytes_total += bytes_count;
         self.video_bytes_partial_sum += bytes_count;
+        self.overlay_video_bytes_sum += bytes_count;
 
         if let Some(frame) = self
             .history_buffer
@@ -230,14 +242,15 @@ impl StatisticsManager {
             let server_fps =
                 1.0 / Duration::max(self.last_frame_present_interval, EPS_INTERVAL).as_secs_f32();
 
-            if self.last_full_report_instant + FULL_REPORT_INTERVAL < Instant::now() {
-                self.last_full_report_instant += FULL_REPORT_INTERVAL;
-
-                let interval_secs = FULL_REPORT_INTERVAL.as_secs_f32();
-                let video_packets_per_sec =
-                    (self.video_packets_partial_sum as f32 / interval_secs) as usize;
-                let video_mbits_per_sec =
-                    self.video_bytes_partial_sum as f32 * 8. / 1e6 / interval_secs;
+            let now = Instant::now();
+            let overlay_elapsed = now.saturating_duration_since(self.last_overlay_metrics_instant);
+            if overlay_elapsed >= self.overlay_metrics_interval {
+                self.last_overlay_metrics_instant = now;
+                let interval_secs = overlay_elapsed.as_secs_f32().max(1e-3);
+                let overlay_packets_per_sec =
+                    (self.overlay_video_packets_sum as f32 / interval_secs) as u32;
+                let overlay_mbits_per_sec =
+                    self.overlay_video_bytes_sum as f32 * 8. / 1e6 / interval_secs;
                 let packet_bits_sample = frame.video_packet_bytes as f32 * 8.0;
                 let throughput_mbps = packet_bits_sample
                     / Duration::max(network_latency, EPS_INTERVAL).as_secs_f32()
@@ -253,10 +266,23 @@ impl StatisticsManager {
                         network_latency_ms: network_latency.as_secs_f32() * 1000.,
                         decode_latency_ms: client_stats.video_decode.as_secs_f32() * 1000.,
                         client_compositor_ms: client_stats.rendering.as_secs_f32() * 1000.,
-                        video_bitrate_mbps: video_mbits_per_sec,
+                        video_bitrate_mbps: overlay_mbits_per_sec,
                         throughput_mbps,
-                        video_packets_per_sec: video_packets_per_sec as u32,
+                        video_packets_per_sec: overlay_packets_per_sec,
                     });
+
+                self.overlay_video_packets_sum = 0;
+                self.overlay_video_bytes_sum = 0;
+            }
+
+            if self.last_full_report_instant + FULL_REPORT_INTERVAL < now {
+                self.last_full_report_instant += FULL_REPORT_INTERVAL;
+
+                let interval_secs = FULL_REPORT_INTERVAL.as_secs_f32();
+                let video_packets_per_sec =
+                    (self.video_packets_partial_sum as f32 / interval_secs) as usize;
+                let video_mbits_per_sec =
+                    self.video_bytes_partial_sum as f32 * 8. / 1e6 / interval_secs;
 
                 alvr_events::send_event(EventType::StatisticsSummary(StatisticsSummary {
                     video_packets_total: self.video_packets_total,
@@ -317,6 +343,11 @@ impl StatisticsManager {
         } else {
             (Duration::ZERO, Duration::ZERO)
         }
+    }
+
+    pub fn set_overlay_metrics_interval(&mut self, interval: Duration) {
+        self.overlay_metrics_interval =
+            interval.clamp(MIN_OVERLAY_METRICS_INTERVAL, MAX_OVERLAY_METRICS_INTERVAL);
     }
 
     pub fn take_overlay_metrics(&mut self) -> Option<alvr_overlay_protocol::StreamMetricsSnapshot> {

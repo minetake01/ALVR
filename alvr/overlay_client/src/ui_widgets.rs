@@ -5,8 +5,8 @@ use crate::{
 use alvr_common::glam::{UVec2, Vec2};
 pub use alvr_overlay_protocol::{
     DEFAULT_WRIST_OFFSET, DominantHand, GlanceSensitivity, KeyboardLayout, KeyboardMode,
-    NotifPosition, OrientationMode, OverlayHostConfig, RightClickMode, VoiceLanguage,
-    VoiceModelId, VoiceStatus,
+    NotifPosition, OrientationMode, OverlayHostConfig, RightClickMode, TelemetryRefreshRate,
+    VoiceLanguage, VoiceModelId, VoiceStatus,
 };
 use alvr_overlay_protocol::{
     CaptureSourceId, CaptureSourceInfo, HostNotification, HostSystemStatus, OverlayAnchor,
@@ -32,6 +32,9 @@ pub struct GlobalOverlayPrefs {
     pub wrist_scale: f32,
     pub wrist_offset: [f32; 3],
     pub wrist_pos_locked: bool,
+    pub wrist_show_date: bool,
+    pub wrist_show_seconds: bool,
+    pub telemetry_refresh_rate: TelemetryRefreshRate,
     pub orientation_mode: OrientationMode,
     pub default_curved: bool,
     pub default_width_m: f32,
@@ -66,6 +69,9 @@ impl GlobalOverlayPrefs {
             wrist_scale: 1.0,
             wrist_offset: DEFAULT_WRIST_OFFSET,
             wrist_pos_locked: false,
+            wrist_show_date: false,
+            wrist_show_seconds: false,
+            telemetry_refresh_rate: TelemetryRefreshRate::Hz2,
             orientation_mode: OrientationMode::Auto,
             default_curved: supports_cylinder,
             default_width_m: 1.35,
@@ -281,6 +287,7 @@ pub enum SettingsAction {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WristWatchAction {
     AddPanel,
+    ShowOverlay,
     ToggleKeyboard,
     ToggleQuickMenu,
 }
@@ -315,6 +322,7 @@ pub enum WristMenuAction {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MetricsAction {
+    CycleRefreshRate,
     TogglePin,
     Close,
 }
@@ -343,6 +351,8 @@ pub enum GlobalSettingsAction {
     SetMaxFps(u32),
     ToggleWristPosLocked,
     ResetWristOffset,
+    SetWristShowDate(bool),
+    SetWristShowSeconds(bool),
     SetKeyboardMode(KeyboardMode),
     SetKeyboardLayout(KeyboardLayout),
     SetKeyboardAutoHide(bool),
@@ -847,11 +857,12 @@ pub fn render_panel_settings(
 // ---------------------------------------------------------------------------
 
 pub fn build_wrist_watch_buttons(
+    overlay_visible: bool,
     can_add_panel: bool,
     keyboard_open: bool,
     quick_menu_open: bool,
 ) -> Vec<UiButton<WristWatchAction>> {
-    vec![
+    let primary_btn = if overlay_visible {
         UiButton::icon_btn(
             [0.47, 0.17, 0.625, 0.83],
             IconKind::Plus,
@@ -861,7 +872,17 @@ pub fn build_wrist_watch_buttons(
                 ButtonStyle::Subtle
             },
             WristWatchAction::AddPanel,
-        ),
+        )
+    } else {
+        UiButton::icon_btn(
+            [0.47, 0.17, 0.625, 0.83],
+            IconKind::Eye,
+            ButtonStyle::Active,
+            WristWatchAction::ShowOverlay,
+        )
+    };
+    vec![
+        primary_btn,
         UiButton::icon_btn(
             [0.642, 0.17, 0.797, 0.83],
             IconKind::Keyboard,
@@ -889,6 +910,8 @@ pub fn render_wrist_watch(
     status: &HostSystemStatus,
     hmd_battery: Option<u8>,
     session_secs: u64,
+    show_date: bool,
+    show_seconds: bool,
     buttons: &[UiButton<WristWatchAction>],
     hovered_idx: [Option<usize>; 2],
 ) -> Vec<u8> {
@@ -900,13 +923,89 @@ pub fn render_wrist_watch(
     canvas.fill_rounded_rect(3.0, 3.0, w - 6.0, h - 6.0, 32.0, Rgba::PANEL_BG);
     canvas.stroke_rounded_rect(3.0, 3.0, w - 6.0, h - 6.0, 32.0, 1.5, Rgba::PANEL_BORDER);
 
-    // Left: Bold HH:MM + hairline micro-battery bar & % + subtle session minutes
-    let time_str = if status.local_time_hhmm.is_empty() {
+    // Left: Optional date + Bold HH:MM(:SS) + hairline micro-battery bar & % + subtle session minutes
+    let time_str = if show_seconds {
+        if status.local_time_hhmmss.is_empty() {
+            "--:--:--"
+        } else {
+            &status.local_time_hhmmss
+        }
+    } else if status.local_time_hhmm.is_empty() {
         "--:--"
     } else {
         &status.local_time_hhmm
     };
-    canvas.draw_text_weighted(time_str, 24.0, 22.0, 160.0, 44.0, FontWeight::SemiBold, Rgba::TEXT_PRIMARY, false);
+
+    let gy = if show_date {
+        let date_str = if status.local_date.is_empty() {
+            "--/-- ---"
+        } else {
+            &status.local_date
+        };
+        canvas.draw_text_in_rect(
+            date_str,
+            24.0,
+            15.0,
+            158.0,
+            20.0,
+            15.0,
+            FontWeight::Medium,
+            Rgba::TEXT_MUTED,
+            false,
+        );
+        if show_seconds {
+            canvas.draw_text_in_rect(
+                time_str,
+                22.0,
+                40.0,
+                160.0,
+                46.0,
+                32.0,
+                FontWeight::SemiBold,
+                Rgba::TEXT_PRIMARY,
+                false,
+            );
+        } else {
+            canvas.draw_text_in_rect(
+                time_str,
+                24.0,
+                37.0,
+                158.0,
+                50.0,
+                40.0,
+                FontWeight::SemiBold,
+                Rgba::TEXT_PRIMARY,
+                false,
+            );
+        }
+        110.0
+    } else {
+        if show_seconds {
+            canvas.draw_text_in_rect(
+                time_str,
+                22.0,
+                24.0,
+                160.0,
+                54.0,
+                33.0,
+                FontWeight::SemiBold,
+                Rgba::TEXT_PRIMARY,
+                false,
+            );
+        } else {
+            canvas.draw_text_weighted(
+                time_str,
+                24.0,
+                22.0,
+                160.0,
+                44.0,
+                FontWeight::SemiBold,
+                Rgba::TEXT_PRIMARY,
+                false,
+            );
+        }
+        104.0
+    };
 
     let hmd_pct = hmd_battery.unwrap_or(0);
     let bat_col = if hmd_pct >= 45 {
@@ -916,9 +1015,8 @@ pub fn render_wrist_watch(
     } else {
         Rgba::DANGER_BORDER
     };
-    // Tiny inline micro-gauge (38 x 7 px)
+    // Tiny inline micro-gauge (38 x 8 px)
     let gx = 26.0;
-    let gy = 104.0;
     canvas.fill_rounded_rect(gx, gy, 38.0, 8.0, 4.0, Rgba::SLIDER_TRACK);
     let fill = (38.0 * (hmd_pct as f32 / 100.0)).max(5.0);
     canvas.fill_rounded_rect(gx, gy, fill, 8.0, 4.0, bat_col);
@@ -2190,8 +2288,17 @@ pub fn render_numpad(buttons: &[UiButton<NumpadAction>], hovered_idx: [Option<us
 // 7. ALVR Live Telemetry & Statistics Panel
 // ---------------------------------------------------------------------------
 
-pub fn build_metrics_buttons(pinned: bool) -> Vec<UiButton<MetricsAction>> {
+pub fn build_metrics_buttons(
+    pinned: bool,
+    refresh_rate: TelemetryRefreshRate,
+) -> Vec<UiButton<MetricsAction>> {
     vec![
+        UiButton::simple(
+            [0.535, 0.04, 0.695, 0.13],
+            refresh_rate.label(),
+            ButtonStyle::Normal,
+            MetricsAction::CycleRefreshRate,
+        ),
         UiButton {
             rect_uv: [0.71, 0.04, 0.87, 0.13],
             extra_rect_uv: None,
@@ -2300,6 +2407,8 @@ pub fn render_metrics_panel(
                 canvas.draw_icon(icon, x + 22.0, y + bh * 0.5, 16.0, fg);
                 canvas.draw_text_in_rect(&btn.label, x + 36.0, y, bw - 42.0, bh, 15.5, FontWeight::Medium, Rgba::TEXT_PRIMARY, false);
             }
+        } else if !btn.label.is_empty() {
+            canvas.draw_text_in_rect(&btn.label, x + 6.0, y, bw - 12.0, bh, 15.0, FontWeight::Medium, fg, true);
         }
     }
 
@@ -2586,51 +2695,64 @@ pub fn build_global_settings_buttons(
             buttons.extend([
                 // Left Col: Wrist Glance Angle
                 UiButton::simple(
-                    [0.035, 0.35, 0.178, 0.46],
+                    [0.035, 0.340, 0.178, 0.435],
                     "Tight",
                     if prefs.glance_sensitivity == GlanceSensitivity::Tight { ButtonStyle::Active } else { ButtonStyle::Subtle },
                     GlobalSettingsAction::SetGlanceSensitivity(GlanceSensitivity::Tight),
                 ),
                 UiButton::simple(
-                    [0.188, 0.35, 0.332, 0.46],
+                    [0.188, 0.340, 0.332, 0.435],
                     "Normal",
                     if prefs.glance_sensitivity == GlanceSensitivity::Normal { ButtonStyle::Active } else { ButtonStyle::Subtle },
                     GlobalSettingsAction::SetGlanceSensitivity(GlanceSensitivity::Normal),
                 ),
                 UiButton::simple(
-                    [0.342, 0.35, 0.485, 0.46],
+                    [0.342, 0.340, 0.485, 0.435],
                     "Wide",
                     if prefs.glance_sensitivity == GlanceSensitivity::Wide { ButtonStyle::Active } else { ButtonStyle::Subtle },
                     GlobalSettingsAction::SetGlanceSensitivity(GlanceSensitivity::Wide),
                 ),
+                // Left Col: Wrist Clock Display (Date & Seconds)
+                UiButton::simple(
+                    [0.035, 0.505, 0.255, 0.600],
+                    if prefs.wrist_show_date { "Date: On" } else { "Date: Off" },
+                    if prefs.wrist_show_date { ButtonStyle::Active } else { ButtonStyle::Subtle },
+                    GlobalSettingsAction::SetWristShowDate(!prefs.wrist_show_date),
+                ),
+                UiButton::simple(
+                    [0.268, 0.505, 0.485, 0.600],
+                    if prefs.wrist_show_seconds { "Sec: On" } else { "Sec: Off" },
+                    if prefs.wrist_show_seconds { ButtonStyle::Active } else { ButtonStyle::Subtle },
+                    GlobalSettingsAction::SetWristShowSeconds(!prefs.wrist_show_seconds),
+                ),
                 // Left Col: New Panel Shape
                 UiButton::simple(
-                    [0.035, 0.56, 0.255, 0.67],
+                    [0.035, 0.670, 0.255, 0.765],
                     "Curved",
                     if prefs.default_curved { ButtonStyle::Active } else { ButtonStyle::Subtle },
                     GlobalSettingsAction::SetDefaultCurved(true),
                 ),
                 UiButton::simple(
-                    [0.268, 0.56, 0.485, 0.67],
+                    [0.268, 0.670, 0.485, 0.765],
                     "Flat",
                     if !prefs.default_curved { ButtonStyle::Active } else { ButtonStyle::Subtle },
                     GlobalSettingsAction::SetDefaultCurved(false),
                 ),
                 // Left Col: Overlay Stream Max FPS
                 UiButton::simple(
-                    [0.035, 0.77, 0.178, 0.88],
+                    [0.035, 0.835, 0.178, 0.930],
                     "30 fps",
                     if prefs.max_fps <= 30 { ButtonStyle::Active } else { ButtonStyle::Subtle },
                     GlobalSettingsAction::SetMaxFps(30),
                 ),
                 UiButton::simple(
-                    [0.188, 0.77, 0.332, 0.88],
+                    [0.188, 0.835, 0.332, 0.930],
                     "45 fps",
                     if prefs.max_fps > 30 && prefs.max_fps <= 45 { ButtonStyle::Active } else { ButtonStyle::Subtle },
                     GlobalSettingsAction::SetMaxFps(45),
                 ),
                 UiButton::simple(
-                    [0.342, 0.77, 0.485, 0.88],
+                    [0.342, 0.835, 0.485, 0.930],
                     "60 fps",
                     if prefs.max_fps > 45 { ButtonStyle::Active } else { ButtonStyle::Subtle },
                     GlobalSettingsAction::SetMaxFps(60),
@@ -2939,9 +3061,10 @@ pub fn render_global_settings(
             );
         }
         SettingsTab::Display => {
-            canvas.draw_text_weighted("WRIST GLANCE ANGLE", 0.038 * w, 0.302 * h, 240.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
-            canvas.draw_text_weighted("DEFAULT PANEL SHAPE", 0.038 * w, 0.512 * h, 240.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
-            canvas.draw_text_weighted("OVERLAY STREAM MAX FPS", 0.038 * w, 0.722 * h, 260.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
+            canvas.draw_text_weighted("WRIST GLANCE ANGLE", 0.038 * w, 0.298 * h, 240.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
+            canvas.draw_text_weighted("WRIST CLOCK", 0.038 * w, 0.463 * h, 240.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
+            canvas.draw_text_weighted("DEFAULT PANEL SHAPE", 0.038 * w, 0.628 * h, 240.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
+            canvas.draw_text_weighted("OVERLAY STREAM MAX FPS", 0.038 * w, 0.793 * h, 260.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
             canvas.draw_text_weighted("PANEL ORIENTATION", 0.528 * w, 0.302 * h, 240.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
         }
         SettingsTab::Keyboard => {
@@ -3159,12 +3282,15 @@ mod tests {
             assert_eq!(hit_test_buttons(&inspector, center).map(|(idx, _)| idx), Some(i));
         }
 
-        let watch = build_wrist_watch_buttons(true, false, true);
+        let watch = build_wrist_watch_buttons(true, true, false, true);
         assert_eq!(watch.len(), 3);
         for (i, b) in watch.iter().enumerate() {
             let center = Vec2::new((b.rect_uv[0] + b.rect_uv[2]) * 0.5, (b.rect_uv[1] + b.rect_uv[3]) * 0.5);
             assert_eq!(hit_test_buttons(&watch, center).map(|(idx, _)| idx), Some(i));
         }
+        let watch_hidden = build_wrist_watch_buttons(false, true, false, false);
+        assert_eq!(watch_hidden[0].action, WristWatchAction::ShowOverlay);
+        assert_eq!(watch_hidden[0].icon, Some(IconKind::Eye));
 
         let menu = build_wrist_menu_buttons(false, 0.72, false, false, false);
         for (i, b) in menu.iter().enumerate() {
@@ -3172,7 +3298,12 @@ mod tests {
             assert_eq!(hit_test_buttons(&menu, center).map(|(idx, _)| idx), Some(i));
         }
 
-        let metrics_btns = build_metrics_buttons(false);
+        let metrics_btns = build_metrics_buttons(false, TelemetryRefreshRate::Hz2);
+        assert_eq!(metrics_btns.len(), 3);
+        for (i, b) in metrics_btns.iter().enumerate() {
+            let center = Vec2::new((b.rect_uv[0] + b.rect_uv[2]) * 0.5, (b.rect_uv[1] + b.rect_uv[3]) * 0.5);
+            assert_eq!(hit_test_buttons(&metrics_btns, center).map(|(idx, _)| idx), Some(i));
+        }
         assert_eq!(
             render_metrics_panel(
                 &StreamMetricsSnapshot::default(),

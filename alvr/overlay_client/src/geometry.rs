@@ -273,7 +273,7 @@ fn head_alignment_factor(head_pose: Pose, mode: OrientationMode) -> f32 {
 
 /// Constructs a right-handed orientation whose `+Z` axis aligns with `z_axis` and whose `+Y` axis
 /// aligns as closely as possible with `ref_up`.
-fn orientation_from_z_and_up(z_axis: Vec3, ref_up: Vec3, fallback_up: Vec3) -> Quat {
+pub(crate) fn orientation_from_z_and_up(z_axis: Vec3, ref_up: Vec3, fallback_up: Vec3) -> Quat {
     let z = z_axis.normalize_or_zero();
     if z.length_squared() < 1e-6 {
         return Quat::IDENTITY;

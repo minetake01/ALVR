@@ -52,6 +52,7 @@ pub struct Harness {
     pub last_hands: [HandOverlayInput; 2],
     pub last_head: Pose,
     last_status_push: Instant,
+    last_metrics_push: Instant,
 }
 
 impl Harness {
@@ -72,6 +73,7 @@ impl Harness {
             last_hands: [HandOverlayInput::default(); 2],
             last_head: default_head(),
             last_status_push: Instant::now(),
+            last_metrics_push: Instant::now(),
         };
         for packet in harness.server.initial_packets() {
             harness.deliver(packet);
@@ -154,14 +156,16 @@ impl Harness {
     ) -> Vec<UiFeedbackEvent> {
         self.last_head = head;
         self.last_hands = hands;
-        // The real server streams metrics/status about once per second.
         if now.saturating_duration_since(self.last_status_push) >= std::time::Duration::from_secs(1)
         {
             self.last_status_push = now;
-            let metrics = OverlayServerPacket::StreamMetrics(self.server.metrics());
             let status = OverlayServerPacket::SystemStatus(self.server.system_status());
-            self.deliver(metrics);
             self.deliver(status);
+        }
+        if now.saturating_duration_since(self.last_metrics_push) >= self.server.metrics_interval {
+            self.last_metrics_push = now;
+            let metrics = OverlayServerPacket::StreamMetrics(self.server.metrics());
+            self.deliver(metrics);
         }
         // No SteamVR behind the harness, so there are no raw buttons to filter.
         let (_, packets) = self

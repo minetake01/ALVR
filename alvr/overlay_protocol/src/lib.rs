@@ -158,6 +158,60 @@ pub struct HostSystemStatus {
     pub pc_battery_percent: Option<u8>,
     pub audio: AudioDeviceVolume,
     pub local_time_hhmm: String,
+    pub local_time_hhmmss: String,
+    pub local_date: String,
+}
+
+/// Update frequency for the live ALVR Telemetry overlay panel.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TelemetryRefreshRate {
+    /// 0.5 Hz (every 2000 ms)
+    Hz05,
+    /// 1 Hz (every 1000 ms)
+    Hz1,
+    /// 2 Hz (every 500 ms, default)
+    #[default]
+    Hz2,
+    /// 4 Hz (every 250 ms)
+    Hz4,
+    /// 10 Hz (every 100 ms)
+    Hz10,
+}
+
+impl TelemetryRefreshRate {
+    pub fn interval_ms(self) -> u32 {
+        match self {
+            Self::Hz05 => 2000,
+            Self::Hz1 => 1000,
+            Self::Hz2 => 500,
+            Self::Hz4 => 250,
+            Self::Hz10 => 100,
+        }
+    }
+
+    pub fn interval(self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.interval_ms() as u64)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hz05 => "0.5 Hz",
+            Self::Hz1 => "1 Hz",
+            Self::Hz2 => "2 Hz",
+            Self::Hz4 => "4 Hz",
+            Self::Hz10 => "10 Hz",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Hz05 => Self::Hz1,
+            Self::Hz1 => Self::Hz2,
+            Self::Hz2 => Self::Hz4,
+            Self::Hz4 => Self::Hz10,
+            Self::Hz10 => Self::Hz05,
+        }
+    }
 }
 
 /// Live ALVR pipeline metrics (mirrors ALVR Dashboard Statistics).
@@ -490,6 +544,8 @@ pub enum OverlayClientPacket {
     UpdateHostConfig(OverlayHostConfig),
     /// Starts or stops push-to-toggle voice dictation on the PC host (only when opted in).
     VoiceToggle,
+    /// Sets the target update interval (milliseconds) for server-pushed `StreamMetrics` snapshots.
+    SetMetricsIntervalMs(u32),
 }
 
 #[cfg(test)]

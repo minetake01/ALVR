@@ -57,6 +57,7 @@ pub struct FakeServer {
     pub streaming: bool,
     pub volume: AudioDeviceVolume,
     pub received: Vec<OverlayClientPacket>,
+    pub metrics_interval: std::time::Duration,
     next_notification_id: u64,
 }
 
@@ -67,6 +68,7 @@ impl FakeServer {
                 master_volume: 0.6,
                 muted: false,
             },
+            metrics_interval: std::time::Duration::from_millis(500),
             ..Default::default()
         }
     }
@@ -84,6 +86,8 @@ impl FakeServer {
             pc_battery_percent: Some(76),
             audio: self.volume,
             local_time_hhmm: "12:34".into(),
+            local_time_hhmmss: "12:34:56".into(),
+            local_date: "12/09 Wed".into(),
         }
     }
 
@@ -132,6 +136,10 @@ impl FakeServer {
                     muted: *muted,
                 };
                 replies.push(OverlayServerPacket::SystemStatus(self.system_status()));
+            }
+            OverlayClientPacket::SetMetricsIntervalMs(ms) => {
+                self.metrics_interval =
+                    std::time::Duration::from_millis(u64::from((*ms).clamp(100, 5000)));
             }
             _ => (),
         }
