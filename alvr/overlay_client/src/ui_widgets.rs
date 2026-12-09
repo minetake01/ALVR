@@ -1913,6 +1913,7 @@ pub fn build_keyboard_buttons(
     mode: KeyboardMode,
     layout: KeyboardLayout,
     shift: bool,
+    shift_locked: bool,
     ctrl: bool,
     alt: bool,
     move_locked: bool,
@@ -2024,6 +2025,7 @@ pub fn build_keyboard_buttons(
         let y1 = y0 + row_h + (spec.h_rows.saturating_sub(1) as f32) * row_step;
 
         let style = match spec.action {
+            KeyboardAction::ToggleShift if shift_locked => ButtonStyle::WarmActive,
             KeyboardAction::ToggleShift if shift => ButtonStyle::Active,
             KeyboardAction::ToggleCtrl if ctrl => ButtonStyle::Active,
             KeyboardAction::ToggleAlt if alt => ButtonStyle::Active,
@@ -3447,6 +3449,7 @@ mod tests {
                 let btns = build_keyboard_buttons(
                     mode,
                     layout,
+                    false,
                     false,
                     false,
                     false,

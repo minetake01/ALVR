@@ -462,6 +462,9 @@ pub struct OverlayManager {
     numpad_pose: Pose,
     numpad_move_locked: bool,
     kb_shift: bool,
+    /// Shift stays held across key presses (engaged by double-tapping Shift).
+    kb_shift_locked: bool,
+    last_shift_tap_time: Option<Instant>,
     kb_ctrl: bool,
     kb_alt: bool,
     last_sent_volume: f32,
@@ -612,6 +615,8 @@ impl OverlayManager {
             numpad_pose: Pose::IDENTITY,
             numpad_move_locked: false,
             kb_shift: false,
+            kb_shift_locked: false,
+            last_shift_tap_time: None,
             kb_ctrl: false,
             kb_alt: false,
             last_sent_volume: -1.0,
@@ -761,6 +766,7 @@ impl OverlayManager {
             self.prefs.keyboard_mode as u64,
             self.prefs.keyboard_layout as u64,
             self.kb_shift as u64,
+            self.kb_shift_locked as u64,
             self.kb_ctrl as u64,
             self.kb_alt as u64,
             self.keyboard_move_locked as u64,
@@ -777,6 +783,7 @@ impl OverlayManager {
                 self.prefs.keyboard_mode,
                 self.prefs.keyboard_layout,
                 self.kb_shift,
+                self.kb_shift_locked,
                 self.kb_ctrl,
                 self.kb_alt,
                 self.keyboard_move_locked,
@@ -2628,6 +2635,7 @@ impl OverlayManager {
                 self.prefs.keyboard_mode,
                 self.prefs.keyboard_layout,
                 self.kb_shift,
+                self.kb_shift_locked,
                 self.kb_ctrl,
                 self.kb_alt,
                 self.keyboard_move_locked,
@@ -3278,7 +3286,9 @@ impl OverlayManager {
                             vk: 0x10,
                             pressed: false,
                         }));
-                    self.kb_shift = false;
+                    if !self.kb_shift_locked {
+                        self.kb_shift = false;
+                    }
                 }
                 if self.kb_alt {
                     self.pending_packets
@@ -3329,7 +3339,24 @@ impl OverlayManager {
                 UiFeedbackCue::KeyPress
             }
             KeyboardAction::ToggleShift => {
-                self.kb_shift = !self.kb_shift;
+                let now = Instant::now();
+                if self.kb_shift_locked {
+                    // Tapping Shift while locked releases the lock.
+                    self.kb_shift_locked = false;
+                    self.kb_shift = false;
+                    self.last_shift_tap_time = None;
+                } else if self.kb_shift
+                    && self
+                        .last_shift_tap_time
+                        .is_some_and(|prev| now.saturating_duration_since(prev) <= DOUBLE_TAP_WINDOW)
+                {
+                    // Double tap: lock Shift on.
+                    self.kb_shift_locked = true;
+                    self.last_shift_tap_time = None;
+                } else {
+                    self.kb_shift = !self.kb_shift;
+                    self.last_shift_tap_time = self.kb_shift.then_some(now);
+                }
                 if self.kb_shift {
                     UiFeedbackCue::ToggleOn
                 } else {
@@ -4550,6 +4577,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             &VoiceStatus::Disabled,
         );
         let mut cache = SurfacePixelCache::default();
@@ -4620,6 +4648,7 @@ mod tests {
         let jis_btns = build_keyboard_buttons(
             KeyboardMode::Compact,
             KeyboardLayout::Jis,
+            false,
             false,
             false,
             false,
@@ -5561,6 +5590,32 @@ mod tests {
         let cue = mgr.execute_keyboard_action(KeyboardAction::VirtualKey(0x41), head);
         mgr.emit_feedback(cue, Some(HandSide::Right));
         assert!(mgr.take_feedback().is_empty());
+    }
+
+    #[test]
+    fn double_tap_shift_locks_until_tapped_again() {
+        let head = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(0.0, 1.6, 0.0),
+        };
+        let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
+
+        // Single tap: one-shot shift, cleared by the next key.
+        mgr.execute_keyboard_action(KeyboardAction::ToggleShift, head);
+        assert!(mgr.kb_shift && !mgr.kb_shift_locked);
+        mgr.execute_keyboard_action(KeyboardAction::VirtualKey(0x41), head);
+        assert!(!mgr.kb_shift && !mgr.kb_shift_locked);
+
+        // Double tap: locked, survives key presses.
+        mgr.execute_keyboard_action(KeyboardAction::ToggleShift, head);
+        mgr.execute_keyboard_action(KeyboardAction::ToggleShift, head);
+        assert!(mgr.kb_shift && mgr.kb_shift_locked);
+        mgr.execute_keyboard_action(KeyboardAction::VirtualKey(0x41), head);
+        assert!(mgr.kb_shift && mgr.kb_shift_locked);
+
+        // Tap while locked: released.
+        mgr.execute_keyboard_action(KeyboardAction::ToggleShift, head);
+        assert!(!mgr.kb_shift && !mgr.kb_shift_locked);
     }
 
     #[test]
