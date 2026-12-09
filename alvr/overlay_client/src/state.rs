@@ -61,6 +61,9 @@ const PINCH_PRESS_THRESHOLD_M: f32 = 0.022;
 const PINCH_RELEASE_THRESHOLD_M: f32 = 0.032;
 const HOVER_FEEDBACK_COOLDOWN: Duration = Duration::from_millis(30);
 const SLIDER_DETENT_STEPS: f32 = 20.0;
+/// Press-and-hold on a virtual key: delay before auto-repeat starts, then repeat interval.
+const KEY_REPEAT_DELAY: Duration = Duration::from_millis(450);
+const KEY_REPEAT_INTERVAL: Duration = Duration::from_millis(40);
 
 // Optical Slate physical proportions (compact wrist watch, slim control rail, crisp popovers)
 const TOOLBAR_SIZE_M: Vec2 = Vec2::new(0.33, 0.048);
@@ -377,6 +380,15 @@ struct ActiveUiSlider {
     target: ActiveSliderTarget,
 }
 
+/// Auto-repeat state for a virtual key button that is being held down by a pointer.
+#[derive(Clone, Copy, Debug)]
+struct KeyRepeatState {
+    surface: UiSurfaceKind,
+    button_idx: usize,
+    vk: u16,
+    next_at: Instant,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ToolbarPlacement {
     panel_id: OverlayId,
@@ -490,6 +502,10 @@ pub struct OverlayManager {
     hand_pinching: [bool; 2],
     grab: Option<GrabState>,
     active_ui_slider: [Option<ActiveUiSlider>; 2],
+    /// Key currently held per hand (auto-repeat); re-armed every frame while still hovered+held.
+    key_repeat: [Option<KeyRepeatState>; 2],
+    /// `key_repeat` carried over from the previous frame, consumed by `handle_ui_interaction`.
+    key_repeat_carry: [Option<KeyRepeatState>; 2],
     active_lasers: [Option<LaserVisual>; 2],
     hovered_panel: [Option<(OverlayId, HitResult)>; 2],
     pending_packets: Vec<OverlayClientPacket>,
@@ -628,6 +644,8 @@ impl OverlayManager {
             hand_pinching: [false; 2],
             grab: None,
             active_ui_slider: [None; 2],
+            key_repeat: [None; 2],
+            key_repeat_carry: [None; 2],
             active_lasers: [None; 2],
             hovered_panel: [None; 2],
             pending_packets: vec![
@@ -1680,6 +1698,9 @@ impl OverlayManager {
             }
 
             let primary_now = hand.primary_click || self.hand_pinching[hand_idx];
+            // Key auto-repeat only survives while the pointer stays held; the UI handler re-arms
+            // it each frame as long as the same key button is still under the ray.
+            self.key_repeat_carry[hand_idx] = self.key_repeat[hand_idx].take().filter(|_| primary_now);
             let primary_just_pressed = primary_now && !self.prev_primary[hand_idx];
             let secondary_now = hand.secondary_click;
             let press_t = if self.prefs.reduced_motion {
@@ -2430,6 +2451,19 @@ impl OverlayManager {
             UiSurfaceKind::Keyboard => {
                 self.ensure_keyboard_buttons();
                 let (idx, action) = hit_test_buttons(&self.cached_kb_buttons, uv)?;
+                let repeat_vk = match action {
+                    KeyboardAction::VirtualKey(vk) => Some(vk),
+                    _ => None,
+                };
+                self.update_key_repeat(
+                    now,
+                    hand_idx,
+                    UiSurfaceKind::Keyboard,
+                    idx,
+                    repeat_vk,
+                    clicked,
+                    held,
+                );
                 if clicked {
                     let cue = self.execute_keyboard_action(action, head_pose);
                     self.emit_feedback(cue, Some(side));
@@ -2439,6 +2473,19 @@ impl OverlayManager {
             UiSurfaceKind::Numpad => {
                 self.ensure_numpad_buttons();
                 let (idx, action) = hit_test_buttons(&self.cached_np_buttons, uv)?;
+                let repeat_vk = match action {
+                    NumpadAction::VirtualKey(vk) => Some(vk),
+                    _ => None,
+                };
+                self.update_key_repeat(
+                    now,
+                    hand_idx,
+                    UiSurfaceKind::Numpad,
+                    idx,
+                    repeat_vk,
+                    clicked,
+                    held,
+                );
                 if clicked {
                     let cue = self.execute_numpad_action(action);
                     self.emit_feedback(cue, Some(side));
@@ -3139,6 +3186,54 @@ impl OverlayManager {
                 UiFeedbackCue::Confirm
             }
         }
+    }
+
+    /// Press-and-hold auto-repeat for virtual keys: after `KEY_REPEAT_DELAY` of continuous hold on
+    /// the same key button, re-send press/release every `KEY_REPEAT_INTERVAL` (like a hardware
+    /// keyboard). The initial press itself is handled by the regular click path.
+    #[allow(clippy::too_many_arguments)]
+    fn update_key_repeat(
+        &mut self,
+        now: Instant,
+        hand_idx: usize,
+        surface: UiSurfaceKind,
+        button_idx: usize,
+        vk: Option<u16>,
+        clicked: bool,
+        held: bool,
+    ) {
+        let Some(vk) = vk else {
+            return;
+        };
+        if clicked {
+            self.key_repeat[hand_idx] = Some(KeyRepeatState {
+                surface,
+                button_idx,
+                vk,
+                next_at: now + KEY_REPEAT_DELAY,
+            });
+            return;
+        }
+        if !held {
+            return;
+        }
+        let Some(mut state) = self.key_repeat_carry[hand_idx].take() else {
+            return;
+        };
+        if state.surface != surface || state.button_idx != button_idx || state.vk != vk {
+            return;
+        }
+        if now >= state.next_at {
+            for pressed in [true, false] {
+                self.pending_packets
+                    .push(OverlayClientPacket::Key(OverlayKeyEvent::VirtualKey {
+                        vk,
+                        pressed,
+                    }));
+            }
+            state.next_at = now + KEY_REPEAT_INTERVAL;
+        }
+        self.key_repeat[hand_idx] = Some(state);
     }
 
     fn execute_keyboard_action(&mut self, action: KeyboardAction, head_pose: Pose) -> UiFeedbackCue {
@@ -5466,6 +5561,71 @@ mod tests {
         let cue = mgr.execute_keyboard_action(KeyboardAction::VirtualKey(0x41), head);
         mgr.emit_feedback(cue, Some(HandSide::Right));
         assert!(mgr.take_feedback().is_empty());
+    }
+
+    #[test]
+    fn held_virtual_key_auto_repeats_after_delay() {
+        let head = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(0.0, 1.6, 0.0),
+        };
+        let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
+        mgr.ensure_keyboard_buttons();
+        let (idx, btn) = mgr
+            .cached_kb_buttons
+            .iter()
+            .enumerate()
+            .find(|(_, b)| b.action == KeyboardAction::VirtualKey(0x41))
+            .expect("A key");
+        let uv = Vec2::new(
+            (btn.rect_uv[0] + btn.rect_uv[2]) * 0.5,
+            (btn.rect_uv[1] + btn.rect_uv[3]) * 0.5,
+        );
+        let count_a = |m: &OverlayManager| {
+            m.pending_packets
+                .iter()
+                .filter(|p| {
+                    matches!(
+                        p,
+                        OverlayClientPacket::Key(OverlayKeyEvent::VirtualKey {
+                            vk: 0x41,
+                            pressed: true
+                        })
+                    )
+                })
+                .count()
+        };
+        let t0 = Instant::now();
+        let mut frame = |m: &mut OverlayManager, t: Instant, clicked: bool| {
+            m.key_repeat_carry[1] = m.key_repeat[1].take();
+            m.handle_ui_interaction(
+                t,
+                1,
+                HandSide::Right,
+                UiSurfaceKind::Keyboard,
+                uv,
+                clicked,
+                true,
+                head,
+            );
+        };
+        mgr.pending_packets.clear();
+        frame(&mut mgr, t0, true);
+        assert_eq!(count_a(&mgr), 1, "initial press types once");
+        frame(&mut mgr, t0 + KEY_REPEAT_DELAY / 2, false);
+        assert_eq!(count_a(&mgr), 1, "no repeat before the delay");
+        frame(&mut mgr, t0 + KEY_REPEAT_DELAY, false);
+        assert_eq!(count_a(&mgr), 2, "repeat starts after the delay");
+        frame(&mut mgr, t0 + KEY_REPEAT_DELAY + KEY_REPEAT_INTERVAL / 2, false);
+        assert_eq!(count_a(&mgr), 2);
+        frame(&mut mgr, t0 + KEY_REPEAT_DELAY + KEY_REPEAT_INTERVAL, false);
+        assert_eq!(count_a(&mgr), 3);
+        // Releasing (no frame re-arm) stops repeating.
+        mgr.key_repeat_carry[1] = None;
+        mgr.key_repeat[1] = None;
+        frame(&mut mgr, t0 + KEY_REPEAT_DELAY * 3, false);
+        assert_eq!(count_a(&mgr), 3);
+        let _ = idx;
     }
 
     #[test]
