@@ -15,8 +15,9 @@ use alvr_common::{
     parking_lot::{Condvar, Mutex},
 };
 use alvr_overlay_protocol::{
-    AtlasLayout, AudioDeviceVolume, CaptureSourceId, OverlayClientPacket, OverlayDecoderConfig,
-    OverlayId, OverlayKeyEvent, OverlayPointerEvent, OverlayServerPacket, OverlayVideoPacketHeader,
+    AtlasLayout, AudioDeviceVolume, CaptureSourceId, CaptureSourceInfo, OverlayClientPacket,
+    OverlayDecoderConfig, OverlayId, OverlayKeyEvent, OverlayPointerEvent, OverlayServerPacket,
+    OverlayVideoPacketHeader,
 };
 use alvr_session::CodecType;
 use std::{
@@ -159,13 +160,18 @@ fn run_worker(
     let mut pending_display_refresh = false;
     let epoch = Instant::now();
 
-    if host_cfg.auto_apply_optimized_resolution
-        && let Some(saved) = host_cfg.optimized_resolution
-        && let Err(e) = display_mode.apply_saved_optimized(saved)
-    {
-        let msg = format!("Applying the optimized resolution failed: {e:#}");
-        error!("{msg}");
-        (callbacks.send_control)(OverlayServerPacket::Error(msg));
+    if host_cfg.auto_apply_optimized_resolution {
+        for (device_name, &saved) in &host_cfg.optimized_resolutions {
+            if let Err(e) = display_mode.apply_saved_optimized(
+                device_name,
+                saved,
+                host_cfg.auto_adjust_dpi_scaling,
+            ) {
+                let msg = format!("Applying optimized resolution for {device_name} failed: {e:#}");
+                error!("{msg}");
+                (callbacks.send_control)(OverlayServerPacket::Error(msg));
+            }
+        }
     }
 
     // Sync initial host config & voice state to VR client (opt-in voice defaults to Disabled)
@@ -173,7 +179,7 @@ fn run_worker(
     (callbacks.send_control)(OverlayServerPacket::VoiceStatus(last_voice_status.clone()));
 
     // Proactively send initial available monitors so client can open immediately.
-    match backends.capture.enumerate_sources() {
+    match enumerate_enriched_sources(&mut backends, &display_mode) {
         Ok(sources) => {
             (callbacks.send_control)(OverlayServerPacket::AvailableSources(sources));
         }
@@ -205,16 +211,18 @@ fn run_worker(
 
         for cmd in pending {
             match cmd {
-                OverlayClientPacket::RequestSources => match backends.capture.enumerate_sources() {
-                    Ok(sources) => {
-                        (callbacks.send_control)(OverlayServerPacket::AvailableSources(sources));
+                OverlayClientPacket::RequestSources => {
+                    match enumerate_enriched_sources(&mut backends, &display_mode) {
+                        Ok(sources) => {
+                            (callbacks.send_control)(OverlayServerPacket::AvailableSources(sources));
+                        }
+                        Err(e) => {
+                            let msg = format!("Overlay source enumeration failed: {e:#}");
+                            error!("{msg}");
+                            (callbacks.send_control)(OverlayServerPacket::Error(msg));
+                        }
                     }
-                    Err(e) => {
-                        let msg = format!("Overlay source enumeration failed: {e:#}");
-                        error!("{msg}");
-                        (callbacks.send_control)(OverlayServerPacket::Error(msg));
-                    }
-                },
+                }
                 OverlayClientPacket::RequestIdr => {
                     pacer.request_idr();
                 }
@@ -402,18 +410,27 @@ fn run_worker(
                 OverlayClientPacket::SetMetricsIntervalMs(_) => {
                     // Handled directly by `alvr_server_core` StatisticsManager.
                 }
-                OverlayClientPacket::RaisePrimaryResolution {
-                    min_width,
+                OverlayClientPacket::SetMonitorResolution {
+                    device_name,
+                    target_width,
                     max_resolution,
-                } => match display_mode.raise_to_width(min_width, max_resolution) {
-                    Ok(Some(res)) => {
+                } => match display_mode.optimize_monitor(
+                    &device_name,
+                    target_width,
+                    max_resolution,
+                    host_cfg.auto_adjust_dpi_scaling,
+                ) {
+                    Ok(Some((res, is_original))) => {
                         info!(
-                            "Raised primary monitor to {}x{} for a {min_width}px-wide VR panel",
-                            res.x, res.y
+                            "Adjusted monitor {} to {}x{} for a {target_width}px-wide VR panel",
+                            device_name, res.x, res.y
                         );
                         pending_display_refresh = true;
-                        // Remember it so the next connection starts at this resolution.
-                        host_cfg.optimized_resolution = Some(res);
+                        if is_original {
+                            host_cfg.optimized_resolutions.remove(&device_name);
+                        } else {
+                            host_cfg.optimized_resolutions.insert(device_name, res);
+                        }
                         if let Err(e) = save_host_config(&config_dir, &host_cfg) {
                             error!("Failed to save optimized resolution: {e:#}");
                         }
@@ -423,20 +440,54 @@ fn run_worker(
                         ));
                     }
                     Ok(None) => {
-                        info!("No larger primary monitor resolution available");
-                        // Resend sources so the client clears its suggestion state.
-                        if let Ok(sources) = backends.capture.enumerate_sources() {
+                        info!("Monitor {device_name} is already at the best available resolution");
+                        if let Ok(sources) =
+                            enumerate_enriched_sources(&mut backends, &display_mode)
+                        {
                             (callbacks.send_control)(OverlayServerPacket::AvailableSources(
                                 sources,
                             ));
                         }
                     }
                     Err(e) => {
-                        let msg = format!("Raising primary monitor resolution failed: {e:#}");
+                        let msg =
+                            format!("Adjusting resolution for {device_name} failed: {e:#}");
                         error!("{msg}");
                         (callbacks.send_control)(OverlayServerPacket::Error(msg));
                     }
                 },
+                OverlayClientPacket::RestoreMonitorResolution { device_name } => {
+                    match display_mode.restore_monitor(&device_name) {
+                        Ok(changed) => {
+                            let removed =
+                                host_cfg.optimized_resolutions.remove(&device_name).is_some();
+                            if removed {
+                                if let Err(e) = save_host_config(&config_dir, &host_cfg) {
+                                    error!("Failed to save host config after restore: {e:#}");
+                                }
+                                last_cfg_mtime = host_config_modified_time(&config_dir);
+                                (callbacks.send_control)(OverlayServerPacket::HostConfig(
+                                    host_cfg.clone(),
+                                ));
+                            }
+                            if changed {
+                                pending_display_refresh = true;
+                            } else if let Ok(sources) =
+                                enumerate_enriched_sources(&mut backends, &display_mode)
+                            {
+                                (callbacks.send_control)(OverlayServerPacket::AvailableSources(
+                                    sources,
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            let msg =
+                                format!("Restoring resolution for {device_name} failed: {e:#}");
+                            error!("{msg}");
+                            (callbacks.send_control)(OverlayServerPacket::Error(msg));
+                        }
+                    }
+                }
             }
         }
 
@@ -447,6 +498,7 @@ fn run_worker(
                 max_fps,
                 bitrate_bps,
                 codec,
+                &display_mode,
                 &mut packer,
                 &mut pacer,
                 &mut backends,
@@ -486,27 +538,62 @@ fn run_worker(
                     let prev_fps = max_fps;
                     let prev_sharp = host_cfg.pre_encode_sharpening;
                     let prev_auto = host_cfg.auto_apply_optimized_resolution;
+                    let prev_dpi = host_cfg.auto_adjust_dpi_scaling;
+                    let prev_saved = host_cfg.optimized_resolutions.clone();
 
                     host_cfg = updated;
                     voice_ctrl.on_config_updated(&host_cfg);
 
-                    // Turning auto-apply on mid-session applies the remembered resolution now.
-                    // Turning it off (or forgetting the resolution) only affects future
-                    // connections, so a resolution the user raised from VR stays until disconnect.
                     let mut display_changed = false;
-                    if host_cfg.auto_apply_optimized_resolution
-                        && !prev_auto
-                        && let Some(saved) = host_cfg.optimized_resolution
-                    {
-                        match display_mode.apply_saved_optimized(saved) {
-                            Ok(changed) => display_changed = changed,
+                    if !host_cfg.auto_apply_optimized_resolution && prev_auto {
+                        // Turning the feature off mid-session immediately restores all monitors.
+                        match display_mode.restore_all() {
+                            Ok(changed) => display_changed |= changed,
                             Err(e) => {
                                 let msg =
-                                    format!("Applying the optimized resolution failed: {e:#}");
+                                    format!("Restoring monitor resolutions failed: {e:#}");
                                 error!("{msg}");
                                 (callbacks.send_control)(OverlayServerPacket::Error(msg));
                             }
                         }
+                    } else if host_cfg.auto_apply_optimized_resolution && !prev_auto {
+                        for (device_name, &saved) in &host_cfg.optimized_resolutions {
+                            match display_mode.apply_saved_optimized(
+                                device_name,
+                                saved,
+                                host_cfg.auto_adjust_dpi_scaling,
+                            ) {
+                                Ok(changed) => display_changed |= changed,
+                                Err(e) => {
+                                    let msg = format!(
+                                        "Applying optimized resolution for {device_name} failed: {e:#}"
+                                    );
+                                    error!("{msg}");
+                                    (callbacks.send_control)(OverlayServerPacket::Error(msg));
+                                }
+                            }
+                        }
+                    } else {
+                        // Any monitor removed from `optimized_resolutions` (Reset in Dashboard)
+                        // is restored immediately.
+                        for device_name in prev_saved.keys() {
+                            if !host_cfg.optimized_resolutions.contains_key(device_name) {
+                                match display_mode.restore_monitor(device_name) {
+                                    Ok(changed) => display_changed |= changed,
+                                    Err(e) => {
+                                        let msg = format!(
+                                            "Restoring resolution for {device_name} failed: {e:#}"
+                                        );
+                                        error!("{msg}");
+                                        (callbacks.send_control)(OverlayServerPacket::Error(msg));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if host_cfg.auto_adjust_dpi_scaling != prev_dpi {
+                        display_mode.sync_dpi_scaling(host_cfg.auto_adjust_dpi_scaling);
                     }
 
                     bitrate_bps = host_cfg
@@ -530,7 +617,8 @@ fn run_worker(
                     (callbacks.send_control)(OverlayServerPacket::HostConfig(host_cfg.clone()));
 
                     if display_changed
-                        && let Ok(sources) = backends.capture.enumerate_sources()
+                        && let Ok(sources) =
+                            enumerate_enriched_sources(&mut backends, &display_mode)
                     {
                         (callbacks.send_control)(OverlayServerPacket::AvailableSources(sources));
                     }
@@ -661,13 +749,26 @@ fn run_worker(
         &mut last_csd,
     );
     voice_ctrl.stop_recording();
-    if let Err(e) = display_mode.restore() {
+    if let Err(e) = display_mode.restore_all() {
         error!("Failed to restore primary display resolution on shutdown: {e:#}");
     }
     info!("Overlay server worker stopped");
 }
 
-/// After the primary monitor resolution changed: publish new sources and re-create the capture
+fn enumerate_enriched_sources(
+    backends: &mut PlatformBackends,
+    display_mode: &DisplayModeController,
+) -> Result<Vec<CaptureSourceInfo>> {
+    let mut sources = backends.capture.enumerate_sources()?;
+    for src in &mut sources {
+        if let CaptureSourceId::Monitor { device_name, .. } = &src.id {
+            src.monitor_resolution = display_mode.monitor_resolution_state(device_name);
+        }
+    }
+    Ok(sources)
+}
+
+/// After a monitor resolution changed: publish new sources and re-create the capture
 /// pipeline for the active tiles at the new size.
 #[allow(clippy::too_many_arguments)]
 fn refresh_after_display_change(
@@ -675,6 +776,7 @@ fn refresh_after_display_change(
     max_fps: u32,
     bitrate_bps: u32,
     codec: CodecType,
+    display_mode: &DisplayModeController,
     packer: &mut AtlasPacker,
     pacer: &mut FramePacer,
     backends: &mut PlatformBackends,
@@ -684,7 +786,7 @@ fn refresh_after_display_change(
     last_csd: &mut Option<Vec<u8>>,
     callbacks: &OverlayServerCallbacks,
 ) {
-    if let Ok(sources) = backends.capture.enumerate_sources() {
+    if let Ok(sources) = enumerate_enriched_sources(backends, display_mode) {
         (callbacks.send_control)(OverlayServerPacket::AvailableSources(sources));
     }
     let Some(existing) = active_layout.as_ref() else {
@@ -931,6 +1033,7 @@ mod tests {
             title: format!("Display {}", idx + 1),
             resolution: UVec2::new(1920, 1080),
             is_primary: idx == 0,
+            monitor_resolution: None,
         }
     }
 

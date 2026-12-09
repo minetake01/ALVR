@@ -5,7 +5,7 @@ use alvr_overlay_protocol::{
 };
 use alvr_overlay_server::{
     display_mode::{
-        HigherResolutionAvailability, higher_primary_resolution_availability,
+        HigherResolutionAvailability, MonitorDisplayStatus, enumerate_monitor_display_statuses,
         open_nvidia_control_panel,
     },
     host_config::{host_config_modified_time, load_host_config, save_host_config},
@@ -48,9 +48,8 @@ pub struct OverlayTab {
     config: OverlayHostConfig,
     last_mtime: Option<SystemTime>,
     last_reload_check: Instant,
-    /// Whether the primary monitor can be raised (refreshed on demand via the Refresh button and
-    /// when the max atlas resolution changes).
-    resolution_availability: HigherResolutionAvailability,
+    /// Live per-monitor resolution, scale factor, DPI, and upgrade availability.
+    monitor_statuses: Vec<MonitorDisplayStatus>,
     mic_devices: Vec<String>,
     download_job: Option<Arc<Mutex<DownloadJobState>>>,
     test_recorder: Option<MicRecorder>,
@@ -63,15 +62,15 @@ impl OverlayTab {
         let config_dir = crate::get_filesystem_layout().config_dir;
         let config = load_host_config(&config_dir);
         let last_mtime = host_config_modified_time(&config_dir);
-        let resolution_availability =
-            higher_primary_resolution_availability(&config_dir, config.max_atlas_resolution);
+        let monitor_statuses =
+            enumerate_monitor_display_statuses(&config_dir, config.max_atlas_resolution);
         let mic_devices = list_input_devices();
         Self {
             config_dir,
             config,
             last_mtime,
             last_reload_check: Instant::now(),
-            resolution_availability,
+            monitor_statuses,
             mic_devices,
             download_job: None,
             test_recorder: None,
@@ -111,8 +110,8 @@ impl OverlayTab {
         }
     }
 
-    fn refresh_resolution_availability(&mut self) {
-        self.resolution_availability = higher_primary_resolution_availability(
+    fn refresh_monitor_statuses(&mut self) {
+        self.monitor_statuses = enumerate_monitor_display_statuses(
             &self.config_dir,
             self.config.max_atlas_resolution,
         );
@@ -125,6 +124,7 @@ impl OverlayTab {
             if mtime != self.last_mtime {
                 self.last_mtime = mtime;
                 self.config = load_host_config(&self.config_dir);
+                self.refresh_monitor_statuses();
             }
         }
     }
@@ -181,7 +181,7 @@ impl OverlayTab {
         let atlas_before = self.config.max_atlas_resolution;
         self.poll_external_changes();
         if self.config.max_atlas_resolution != atlas_before {
-            self.refresh_resolution_availability();
+            self.refresh_monitor_statuses();
         }
 
         // Handle finished download completion
@@ -218,7 +218,7 @@ impl OverlayTab {
                     if ui.button("Reset Defaults").clicked() {
                         self.config = OverlayHostConfig::default();
                         changed = true;
-                        self.refresh_resolution_availability();
+                        self.refresh_monitor_statuses();
                     }
                 });
             });
@@ -259,7 +259,7 @@ impl OverlayTab {
                                     .changed()
                                 {
                                     changed = true;
-                                    self.refresh_resolution_availability();
+                                    self.refresh_monitor_statuses();
                                 }
                             }
                         });
@@ -290,92 +290,189 @@ impl OverlayTab {
                         }
                         ui.end_row();
 
+                        let any_available = self
+                            .monitor_statuses
+                            .iter()
+                            .any(|m| m.availability == HigherResolutionAvailability::Available);
+                        let smallest_blocked = self
+                            .monitor_statuses
+                            .iter()
+                            .filter_map(|m| match m.availability {
+                                HigherResolutionAvailability::BlockedByAtlasLimit(res) => Some(res),
+                                _ => None,
+                            })
+                            .min_by_key(|r| (r.x, r.y));
+                        let mut refresh_needed = false;
+
                         ui.label("Resolution");
                         ui.horizontal_wrapped(|ui| {
-                            let availability = self.resolution_availability;
-                            let available =
-                                availability == HigherResolutionAvailability::Available;
-                            // Shown unchecked while unavailable; the saved preference is kept so
-                            // it comes back once the cause is fixed.
                             let mut shown_off = false;
-                            let value = if available {
+                            let value = if any_available {
                                 &mut self.config.auto_apply_optimized_resolution
                             } else {
                                 &mut shown_off
                             };
                             let resp = ui.add_enabled(
-                                available,
+                                any_available,
                                 egui::Checkbox::new(value, "Use Optimized Resolution"),
                             );
                             changed |= resp.changed();
-                            match availability {
-                                HigherResolutionAvailability::Available => {
-                                    resp.on_hover_text(
-                                        "Applies the resolution chosen with the VR toolbar's \
-                                         optimize-resolution button when a headset connects, \
-                                         and restores the original on disconnect.",
-                                    );
-                                }
-                                HigherResolutionAvailability::BlockedByAtlasLimit(needed) => {
-                                    resp.on_disabled_hover_text(format!(
-                                        "Higher monitor resolutions exist (from {}x{}) but exceed \
-                                         the Max Atlas Resolution.",
-                                        needed.x, needed.y
-                                    ));
-                                    // Smallest preset that fits the monitor's next mode, if any.
-                                    match ATLAS_RESOLUTION_PRESETS
-                                        .iter()
-                                        .find(|(r, _)| r.x >= needed.x && r.y >= needed.y)
-                                    {
-                                        Some(&(preset, label)) => {
-                                            ui.label(
-                                                RichText::new("Max Atlas Resolution is too low.")
-                                                    .size(12.0)
-                                                    .color(theme::KO_RED),
-                                            );
-                                            if ui
-                                                .button(format!("Set Max Atlas to {label}"))
-                                                .clicked()
-                                            {
-                                                self.config.max_atlas_resolution = preset;
-                                                changed = true;
-                                                self.refresh_resolution_availability();
-                                            }
-                                        }
-                                        None => {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "The next monitor resolution ({}x{}) is above \
-                                                     the largest Max Atlas Resolution. Choose a \
-                                                     smaller DSR factor.",
-                                                    needed.x, needed.y
-                                                ))
+                            if any_available {
+                                resp.on_hover_text(
+                                    "Re-applies each monitor's optimized resolution when a \
+                                     headset connects and restores the original on disconnect. \
+                                     Turning this off restores all monitors immediately.",
+                                );
+                            } else if let Some(needed) = smallest_blocked {
+                                resp.on_disabled_hover_text(format!(
+                                    "Higher monitor resolutions exist (from {}x{}) but exceed \
+                                     the Max Atlas Resolution.",
+                                    needed.x, needed.y
+                                ));
+                                match ATLAS_RESOLUTION_PRESETS
+                                    .iter()
+                                    .find(|(r, _)| r.x >= needed.x && r.y >= needed.y)
+                                {
+                                    Some(&(preset, label)) => {
+                                        ui.label(
+                                            RichText::new("Max Atlas Resolution is too low.")
                                                 .size(12.0)
                                                 .color(theme::KO_RED),
-                                            );
-                                            self.nvidia_control_panel_button(ui);
+                                        );
+                                        if ui
+                                            .button(format!("Set Max Atlas to {label}"))
+                                            .clicked()
+                                        {
+                                            self.config.max_atlas_resolution = preset;
+                                            changed = true;
+                                            refresh_needed = true;
                                         }
                                     }
+                                    None => {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Next mode ({}x{}) exceeds Max Atlas Resolution. \
+                                                 Choose a smaller DSR factor.",
+                                                needed.x, needed.y
+                                            ))
+                                            .size(12.0)
+                                            .color(theme::KO_RED),
+                                        );
+                                        self.nvidia_control_panel_button(ui);
+                                    }
                                 }
-                                HigherResolutionAvailability::NoHigherMode => {
-                                    resp.on_disabled_hover_text(
-                                        "The primary monitor has no higher resolution to switch \
-                                         to. Enable DSR / DLDSR in the NVIDIA Control Panel \
-                                         (Manage 3D settings → DSR - Factors), then click \
-                                         Refresh.",
-                                    );
-                                    self.nvidia_control_panel_button(ui);
-                                }
+                            } else {
+                                resp.on_disabled_hover_text(
+                                    "No connected monitor has a higher resolution to switch \
+                                     to. Enable DSR / DLDSR in the NVIDIA Control Panel \
+                                     (Manage 3D settings → DSR - Factors), then click \
+                                     Refresh.",
+                                );
+                                self.nvidia_control_panel_button(ui);
                             }
                             if ui
                                 .button("Refresh")
-                                .on_hover_text("Re-check the primary monitor's resolutions.")
+                                .on_hover_text("Re-check connected monitors' resolutions.")
                                 .clicked()
                             {
-                                self.refresh_resolution_availability();
+                                refresh_needed = true;
                             }
                         });
                         ui.end_row();
+
+                        ui.label("OS Scaling (DPI)");
+                        changed |= ui
+                            .checkbox(
+                                &mut self.config.auto_adjust_dpi_scaling,
+                                "Auto-adjust with resolution",
+                            )
+                            .on_hover_text(
+                                "Temporarily scales Windows text/UI size (to the nearest 25% \
+                                 step) proportionally when ALVR changes monitor resolution, so \
+                                 physical monitors stay readable and multi-monitor scaling \
+                                 stays consistent. Restored automatically on disconnect.",
+                            )
+                            .changed();
+                        ui.end_row();
+
+                        if !self.monitor_statuses.is_empty() {
+                            ui.label("Monitors");
+                            ui.scope(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.vertical(|ui| {
+                                    let statuses = self.monitor_statuses.clone();
+                                    for m in statuses {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let label = if m.is_primary {
+                                                format!("Display {} (Primary)", m.display_index + 1)
+                                            } else {
+                                                format!("Display {}", m.display_index + 1)
+                                            };
+                                            let scale = m.scale_factor();
+                                            let mut summary = format!(
+                                                "{}×{} ({scale:.2}x)",
+                                                m.current_resolution.x, m.current_resolution.y
+                                            );
+                                            if let Some(dpi) = m.dpi_percent {
+                                                summary.push_str(&format!(" • {dpi}%"));
+                                            }
+                                            ui.label(RichText::new(label).size(12.0).strong());
+                                            ui.label(
+                                                RichText::new(summary)
+                                                    .size(12.0)
+                                                    .color(theme::FG),
+                                            );
+
+                                            if let Some(saved_res) = self
+                                                .config
+                                                .optimized_resolutions
+                                                .get(&m.device_name)
+                                                .copied()
+                                            {
+                                                if saved_res != m.current_resolution {
+                                                    let saved_scale = if m.original_resolution.x > 0
+                                                    {
+                                                        saved_res.x as f32
+                                                            / m.original_resolution.x as f32
+                                                    } else {
+                                                        1.0
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "→ {}×{} ({saved_scale:.2}x)",
+                                                            saved_res.x, saved_res.y
+                                                        ))
+                                                        .size(11.5)
+                                                        .color(theme::FG),
+                                                    );
+                                                }
+                                                if ui
+                                                    .small_button("Reset")
+                                                    .on_hover_text(
+                                                        "Forget this monitor's optimized \
+                                                         resolution and restore it immediately \
+                                                         if connected.",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.config
+                                                        .optimized_resolutions
+                                                        .remove(&m.device_name);
+                                                    changed = true;
+                                                    refresh_needed = true;
+                                                }
+                                            }
+                                        });
+                                    }
+                                });
+                            });
+                            ui.end_row();
+                        }
+
+                        if refresh_needed {
+                            self.refresh_monitor_statuses();
+                        }
                     });
 
                 ui.add_space(6.0);

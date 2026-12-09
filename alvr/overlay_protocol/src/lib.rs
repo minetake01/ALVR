@@ -4,7 +4,7 @@ use alvr_common::{
 };
 use alvr_session::CodecType;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 /// Multiplexed ALVR stream ID dedicated to overlay atlas video frames.
 pub const OVERLAY_VIDEO: u16 = 6;
@@ -20,6 +20,16 @@ pub enum CaptureSourceId {
     Window { hwnd: u64 },
 }
 
+/// Per-monitor resolution capability and baseline state reported by the PC host.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct MonitorResolutionState {
+    /// Original (baseline) monitor resolution before ALVR temporarily modified it.
+    /// Equal to `CaptureSourceInfo::resolution` when unmodified.
+    pub original_resolution: UVec2,
+    /// Same-aspect supported resolutions at or above `original_resolution`, sorted ascending.
+    pub available_resolutions: Vec<UVec2>,
+}
+
 /// Metadata describing an available PC capture source.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct CaptureSourceInfo {
@@ -27,6 +37,9 @@ pub struct CaptureSourceInfo {
     pub title: String,
     pub resolution: UVec2,
     pub is_primary: bool,
+    /// Present for physical monitors whose display modes can be queried/adjusted on the host.
+    #[serde(default)]
+    pub monitor_resolution: Option<MonitorResolutionState>,
 }
 
 /// Pixel rectangle within the packed overlay video atlas.
@@ -464,12 +477,15 @@ pub struct OverlayHostConfig {
     pub max_atlas_resolution: UVec2,
     /// Pre-encode Contrast Adaptive Sharpening (CAS) strength (`0.0..=1.0`).
     pub pre_encode_sharpening: f32,
-    /// When enabled, re-applies `optimized_resolution` to the primary Windows monitor when a
-    /// headset connects (never lowering it). The original resolution is restored on disconnect.
+    /// When enabled, re-applies `optimized_resolutions` to matching Windows monitors when a
+    /// headset connects and restores their original modes on disconnect.
     pub auto_apply_optimized_resolution: bool,
-    /// Primary monitor resolution chosen by the last VR toolbar "optimize resolution" press.
-    /// `None` until the button has been used (or after "Forget" in the Dashboard).
-    pub optimized_resolution: Option<UVec2>,
+    /// When enabled, temporarily adjusts each monitor's Windows DPI scaling (to the nearest 25%
+    /// step) proportionally when ALVR changes its resolution, restoring it on disconnect.
+    pub auto_adjust_dpi_scaling: bool,
+    /// Per-monitor (`device_name`) resolution chosen by the VR toolbar "optimize resolution"
+    /// button. Cleared per monitor when restored from VR or reset in the Dashboard.
+    pub optimized_resolutions: BTreeMap<String, UVec2>,
     /// Overrides the headset's estimated pixels-per-degree used by the VR toolbar's
     /// "optimize resolution" suggestion. `None` uses the built-in per-device estimate.
     pub custom_ppd: Option<f32>,
@@ -497,7 +513,8 @@ impl OverlayHostConfig {
             max_atlas_resolution: UVec2::new(3840, 2160),
             pre_encode_sharpening: 0.50,
             auto_apply_optimized_resolution: true,
-            optimized_resolution: None,
+            auto_adjust_dpi_scaling: false,
+            optimized_resolutions: BTreeMap::new(),
             custom_ppd: None,
             notifications_enabled: true,
             voice_enabled: false,
@@ -551,13 +568,17 @@ pub enum OverlayClientPacket {
     VoiceToggle,
     /// Sets the target update interval (milliseconds) for server-pushed `StreamMetrics` snapshots.
     SetMetricsIntervalMs(u32),
-    /// Asks the host to raise the primary monitor resolution so its width is at least
-    /// `min_width` (never lowered, capped by the monitor's modes and `max_resolution`). The
-    /// original resolution is restored on disconnect.
-    RaisePrimaryResolution {
-        min_width: u32,
+    /// Asks the host to adjust a monitor to the best supported resolution for `target_width`
+    /// (bounded below by the monitor's original resolution and above by `max_resolution`).
+    /// The original resolution (and DPI scaling) is restored on disconnect.
+    SetMonitorResolution {
+        device_name: String,
+        target_width: u32,
         max_resolution: UVec2,
     },
+    /// Restores a monitor to its original resolution (and DPI scaling) and forgets its saved
+    /// optimized resolution.
+    RestoreMonitorResolution { device_name: String },
 }
 
 /// Estimated angular resolution (pixels per degree) of a headset, used to derive the desktop
@@ -580,12 +601,80 @@ pub const CUSTOM_PPD_RANGE: std::ops::RangeInclusive<f32> = 8.0..=60.0;
 /// Multiplier above the bare PPD estimate so encoding/resampling losses don't blur text.
 pub const OPTIMAL_RESOLUTION_HEADROOM: f32 = 1.25;
 
-/// Desktop width (pixels) needed for a flat panel of `width_m` meters seen at `distance_m` to use
-/// the headset's full angular resolution.
-pub fn optimal_desktop_width(ppd: f32, width_m: f32, distance_m: f32) -> u32 {
+/// Horizontal angular span (degrees) subtended by a panel of arc/flat width `width_m` seen at
+/// `distance_m` from its center.
+pub fn panel_horizontal_fov_deg(width_m: f32, distance_m: f32, shape: OverlayShape) -> f32 {
+    let width = width_m.max(0.0);
     let distance = distance_m.max(0.1);
-    let fov_deg = 2.0 * (width_m.max(0.0) * 0.5 / distance).atan().to_degrees();
+    let half_angle_rad = match shape {
+        OverlayShape::Quad => (width * 0.5 / distance).atan(),
+        OverlayShape::Cylinder { central_angle } if central_angle > 1e-4 => {
+            let radius = width / central_angle;
+            let half = central_angle * 0.5;
+            let edge_x = radius * half.sin();
+            let edge_z = radius * (1.0 - half.cos());
+            edge_x.atan2((distance - edge_z).max(0.05))
+        }
+        OverlayShape::Cylinder { .. } => (width * 0.5 / distance).atan(),
+    };
+    (2.0 * half_angle_rad).to_degrees()
+}
+
+/// Desktop width (pixels) needed for a panel of `width_m` meters seen at `distance_m` to use
+/// the headset's full angular resolution.
+pub fn optimal_desktop_width(
+    ppd: f32,
+    width_m: f32,
+    distance_m: f32,
+    shape: OverlayShape,
+) -> u32 {
+    let fov_deg = panel_horizontal_fov_deg(width_m, distance_m, shape);
     (ppd * fov_deg * OPTIMAL_RESOLUTION_HEADROOM).round() as u32
+}
+
+/// Returns true if two resolutions share the same aspect ratio within a 1% tolerance
+/// (e.g. 1366x768 vs 16:9).
+pub fn same_aspect_ratio(a: UVec2, b: UVec2) -> bool {
+    if a.x == 0 || a.y == 0 || b.x == 0 || b.y == 0 {
+        return false;
+    }
+    let lhs = a.x as u64 * b.y as u64;
+    let rhs = a.y as u64 * b.x as u64;
+    lhs.abs_diff(rhs) * 100 <= rhs
+}
+
+/// Chooses the best supported resolution for a monitor whose original (baseline) resolution is
+/// `original`, targeting at least `target_width` desktop pixels without exceeding `max_resolution`
+/// and never dropping below `original`.
+pub fn pick_optimal_resolution(
+    available: &[UVec2],
+    original: UVec2,
+    target_width: u32,
+    max_resolution: UVec2,
+) -> Option<UVec2> {
+    if original.x == 0 || original.y == 0 {
+        return None;
+    }
+    let mut candidates: Vec<UVec2> = available
+        .iter()
+        .copied()
+        .filter(|r| same_aspect_ratio(*r, original))
+        .filter(|r| r.x >= original.x && r.y >= original.y)
+        .filter(|r| r.x <= max_resolution.x && r.y <= max_resolution.y)
+        .collect();
+    if original.x <= max_resolution.x
+        && original.y <= max_resolution.y
+        && !candidates.contains(&original)
+    {
+        candidates.push(original);
+    }
+    candidates.sort_by_key(|r| (r.x, r.y));
+    candidates.dedup();
+    candidates
+        .iter()
+        .copied()
+        .find(|r| r.x >= target_width)
+        .or_else(|| candidates.last().copied())
 }
 
 #[cfg(test)]
@@ -593,14 +682,63 @@ mod tests {
     use super::*;
 
     #[test]
-    fn optimal_width_for_default_panel() {
+    fn optimal_width_for_default_and_curved_panels() {
         // Default ALVR panel: 1.35 m wide at 1.35 m (≈53°).
-        let q3 = optimal_desktop_width(headset_pixels_per_degree("Quest 3"), 1.35, 1.35);
-        let q2 = optimal_desktop_width(headset_pixels_per_degree("Quest 2"), 1.35, 1.35);
+        let q3 = optimal_desktop_width(
+            headset_pixels_per_degree("Quest 3"),
+            1.35,
+            1.35,
+            OverlayShape::Quad,
+        );
+        let q2 = optimal_desktop_width(
+            headset_pixels_per_degree("Quest 2"),
+            1.35,
+            1.35,
+            OverlayShape::Quad,
+        );
         assert!((1600..1700).contains(&q3), "{q3}");
         assert!((1290..1350).contains(&q2), "{q2}");
         // Bigger panel at the same distance needs more pixels.
-        assert!(optimal_desktop_width(25.0, 2.0, 1.35) > q3);
+        assert!(optimal_desktop_width(25.0, 2.0, 1.35, OverlayShape::Quad) > q3);
+        // Curving the panel around the viewer wraps edges closer, increasing angular width.
+        let curved = optimal_desktop_width(
+            25.0,
+            1.35,
+            1.35,
+            OverlayShape::Cylinder {
+                central_angle: 0.9,
+            },
+        );
+        assert!(curved > q3, "curved={curved}, flat={q3}");
+    }
+
+    #[test]
+    fn pick_optimal_resolution_scales_up_and_down_bounded_by_original() {
+        let modes = [
+            UVec2::new(1920, 1080),
+            UVec2::new(2560, 1440),
+            UVec2::new(3840, 2160),
+        ];
+        let orig = UVec2::new(1920, 1080);
+        let cap = UVec2::new(3840, 2160);
+
+        // Small target stays at original (never drops below original).
+        assert_eq!(pick_optimal_resolution(&modes, orig, 1200, cap), Some(orig));
+        // Mid target picks 1440p.
+        assert_eq!(
+            pick_optimal_resolution(&modes, orig, 2400, cap),
+            Some(UVec2::new(2560, 1440))
+        );
+        // Large target picks 4K.
+        assert_eq!(
+            pick_optimal_resolution(&modes, orig, 3500, cap),
+            Some(UVec2::new(3840, 2160))
+        );
+        // Capped by max_resolution.
+        assert_eq!(
+            pick_optimal_resolution(&modes, orig, 3500, UVec2::new(2560, 1440)),
+            Some(UVec2::new(2560, 1440))
+        );
     }
 
     #[test]

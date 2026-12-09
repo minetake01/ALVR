@@ -617,6 +617,7 @@ impl CaptureBackend for DxgiCaptureBackend {
                 title: m.title.clone(),
                 resolution: m.resolution(),
                 is_primary: m.is_primary,
+                monitor_resolution: None,
             })
             .collect();
         sources.extend(enumerate_capturable_windows());

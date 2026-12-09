@@ -3,13 +3,20 @@ use alvr_common::{
     glam::UVec2,
     info, warn,
 };
+use alvr_overlay_protocol::{MonitorResolutionState, pick_optimal_resolution, same_aspect_ratio};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
 
 const DISPLAY_BACKUP_FILE: &str = "overlay_display_backup.json";
+
+/// Standard Windows DPI scale steps exposed by DisplayConfig (25% / 50% increments).
+pub const WINDOWS_DPI_SCALES: &[u32] = &[
+    100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500,
+];
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct SavedDisplayMode {
@@ -18,13 +25,20 @@ pub struct SavedDisplayMode {
     pub height: u32,
     pub refresh_hz: u32,
     pub bits_per_pel: u32,
+    /// Original Windows DPI scaling percentage (e.g. 100, 125, 150) before ALVR changed it.
+    #[serde(default)]
+    pub dpi_percent: Option<u32>,
 }
 
 fn backup_path(config_dir: &Path) -> PathBuf {
     config_dir.join(DISPLAY_BACKUP_FILE)
 }
 
-fn write_backup(config_dir: &Path, saved: &SavedDisplayMode) -> Result<()> {
+fn write_backups(config_dir: &Path, saved: &BTreeMap<String, SavedDisplayMode>) -> Result<()> {
+    if saved.is_empty() {
+        remove_backups(config_dir);
+        return Ok(());
+    }
     fs::create_dir_all(config_dir)?;
     let tmp = config_dir.join(format!("{DISPLAY_BACKUP_FILE}.tmp"));
     fs::write(&tmp, serde_json::to_string_pretty(saved)?)?;
@@ -32,21 +46,45 @@ fn write_backup(config_dir: &Path, saved: &SavedDisplayMode) -> Result<()> {
     Ok(())
 }
 
-fn read_backup(config_dir: &Path) -> Option<SavedDisplayMode> {
-    let text = fs::read_to_string(backup_path(config_dir)).ok()?;
-    serde_json::from_str(&text).ok()
+fn read_backups(config_dir: &Path) -> BTreeMap<String, SavedDisplayMode> {
+    let Ok(text) = fs::read_to_string(backup_path(config_dir)) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
 }
 
-fn remove_backup(config_dir: &Path) {
+fn remove_backups(config_dir: &Path) {
     let _ = fs::remove_file(backup_path(config_dir));
 }
 
-/// Returns the unique `(width, height)` resolutions supported by the current primary display.
-pub fn primary_supported_resolutions() -> Vec<UVec2> {
-    let Ok(current) = platform::query_primary_mode() else {
+/// Picks the closest supported Windows DPI scale percentage for a monitor whose original
+/// resolution was `original_width` at `original_dpi_percent`, now switched to `target_width`.
+pub fn target_dpi_percent(
+    original_dpi_percent: u32,
+    original_width: u32,
+    target_width: u32,
+    min_percent: u32,
+    max_percent: u32,
+) -> u32 {
+    if original_width == 0 || target_width == 0 || original_dpi_percent == 0 {
+        return original_dpi_percent;
+    }
+    let desired =
+        (original_dpi_percent as f64 * target_width as f64 / original_width as f64).round() as u32;
+    WINDOWS_DPI_SCALES
+        .iter()
+        .copied()
+        .filter(|&p| p >= min_percent && p <= max_percent)
+        .min_by_key(|&p| (p.abs_diff(desired), p))
+        .unwrap_or(original_dpi_percent)
+}
+
+/// Returns the unique `(width, height)` resolutions supported by `device_name`.
+pub fn monitor_supported_resolutions(device_name: &str) -> Vec<UVec2> {
+    let Ok(current) = platform::query_monitor_mode(device_name) else {
         return Vec::new();
     };
-    let Ok(modes) = platform::enumerate_modes(&current.device_name) else {
+    let Ok(modes) = platform::enumerate_modes(device_name) else {
         return Vec::new();
     };
     let mut unique: Vec<UVec2> = modes
@@ -59,7 +97,23 @@ pub fn primary_supported_resolutions() -> Vec<UVec2> {
     unique
 }
 
-/// Whether "optimize resolution" has anywhere to switch the primary monitor to.
+/// Filters `supported` to same-aspect modes at or above `baseline`, sorted ascending.
+pub fn same_aspect_modes_from(supported: &[UVec2], baseline: UVec2) -> Vec<UVec2> {
+    let mut out: Vec<UVec2> = supported
+        .iter()
+        .copied()
+        .filter(|r| same_aspect_ratio(*r, baseline))
+        .filter(|r| r.x >= baseline.x && r.y >= baseline.y)
+        .collect();
+    if baseline.x > 0 && baseline.y > 0 && !out.contains(&baseline) {
+        out.push(baseline);
+    }
+    out.sort_by_key(|r| (r.x, r.y));
+    out.dedup();
+    out
+}
+
+/// Whether "optimize resolution" has a higher mode to switch a monitor to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HigherResolutionAvailability {
     /// A larger same-aspect mode exists within the atlas limit.
@@ -77,70 +131,91 @@ pub fn classify_higher_resolution(
     baseline: UVec2,
     max_resolution: UVec2,
 ) -> HigherResolutionAvailability {
-    if pick_raised_resolution(supported, baseline, u32::MAX, max_resolution).is_some() {
+    let has_within_atlas = supported.iter().copied().any(|r| {
+        same_aspect_ratio(r, baseline)
+            && r.x > baseline.x
+            && r.y > baseline.y
+            && r.x <= max_resolution.x
+            && r.y <= max_resolution.y
+    });
+    if has_within_atlas {
         return HigherResolutionAvailability::Available;
     }
-    match pick_raised_resolution(supported, baseline, 0, UVec2::MAX) {
+    let smallest_above = supported
+        .iter()
+        .copied()
+        .filter(|r| same_aspect_ratio(*r, baseline) && r.x > baseline.x && r.y > baseline.y)
+        .min_by_key(|r| (r.x, r.y));
+    match smallest_above {
         Some(smallest) => HigherResolutionAvailability::BlockedByAtlasLimit(smallest),
         None => HigherResolutionAvailability::NoHigherMode,
     }
 }
 
-/// Checks the live primary monitor. While ALVR has temporarily raised the resolution, the saved
-/// original in `config_dir` is used as the baseline.
-pub fn higher_primary_resolution_availability(
-    config_dir: &Path,
-    max_resolution: UVec2,
-) -> HigherResolutionAvailability {
-    let baseline = match read_backup(config_dir) {
-        Some(orig) => UVec2::new(orig.width, orig.height),
-        None => match platform::query_primary_mode() {
-            Ok(cur) => UVec2::new(cur.width, cur.height),
-            Err(_) => return HigherResolutionAvailability::NoHigherMode,
-        },
-    };
-    classify_higher_resolution(&primary_supported_resolutions(), baseline, max_resolution)
+/// Live per-monitor display summary for the Dashboard UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MonitorDisplayStatus {
+    pub device_name: String,
+    pub display_index: u32,
+    pub is_primary: bool,
+    pub current_resolution: UVec2,
+    pub original_resolution: UVec2,
+    pub dpi_percent: Option<u32>,
+    pub availability: HigherResolutionAvailability,
 }
 
-/// Opens the NVIDIA Control Panel so users can enable DSR / DLDSR resolutions for "Use optimal
-/// resolution". Prefers the legacy installer build, then the Microsoft Store (DCH) app; if neither
+impl MonitorDisplayStatus {
+    /// Current width ratio relative to the monitor's original (baseline) resolution.
+    pub fn scale_factor(&self) -> f32 {
+        if self.original_resolution.x == 0 {
+            1.0
+        } else {
+            self.current_resolution.x as f32 / self.original_resolution.x as f32
+        }
+    }
+}
+
+/// Enumerates all active Windows monitors with their current/baseline resolutions, DPI scale,
+/// and higher-resolution availability.
+pub fn enumerate_monitor_display_statuses(
+    config_dir: &Path,
+    max_resolution: UVec2,
+) -> Vec<MonitorDisplayStatus> {
+    let backups = read_backups(config_dir);
+    let Ok(devices) = platform::enumerate_active_monitors() else {
+        return Vec::new();
+    };
+    devices
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, (device_name, is_primary))| {
+            let cur = platform::query_monitor_mode(&device_name).ok()?;
+            let current_resolution = UVec2::new(cur.width, cur.height);
+            let original_resolution = backups
+                .get(&device_name)
+                .map(|orig| UVec2::new(orig.width, orig.height))
+                .unwrap_or(current_resolution);
+            let supported = monitor_supported_resolutions(&device_name);
+            let availability =
+                classify_higher_resolution(&supported, original_resolution, max_resolution);
+            Some(MonitorDisplayStatus {
+                device_name,
+                display_index: idx as u32,
+                is_primary,
+                current_resolution,
+                original_resolution,
+                dpi_percent: cur.dpi_percent,
+                availability,
+            })
+        })
+        .collect()
+}
+
+/// Opens the NVIDIA Control Panel so users can enable DSR / DLDSR resolutions.
+/// Prefers the legacy installer build, then the Microsoft Store (DCH) app; if neither
 /// is installed, opens its Microsoft Store page and returns an error.
 pub fn open_nvidia_control_panel() -> Result<()> {
     platform::open_nvidia_control_panel()
-}
-
-/// Chooses the resolution to switch the primary monitor to for "Optimize resolution":
-/// the smallest supported mode with the current aspect ratio whose width is at least `min_width`,
-/// capped by `max_resolution` (the overlay atlas limit) and the monitor's largest mode.
-/// Returns `None` when no larger resolution is available (never lowers the resolution).
-pub fn pick_raised_resolution(
-    supported: &[UVec2],
-    current: UVec2,
-    min_width: u32,
-    max_resolution: UVec2,
-) -> Option<UVec2> {
-    if current.x == 0 || current.y == 0 {
-        return None;
-    }
-    let same_aspect = |r: &UVec2| {
-        // Cross-multiplied with a 1% tolerance (e.g. 1366x768 vs 16:9).
-        let lhs = r.x as u64 * current.y as u64;
-        let rhs = r.y as u64 * current.x as u64;
-        lhs.abs_diff(rhs) * 100 <= rhs
-    };
-    let mut candidates: Vec<UVec2> = supported
-        .iter()
-        .copied()
-        .filter(|r| same_aspect(r))
-        .filter(|r| r.x > current.x && r.y > current.y)
-        .filter(|r| r.x <= max_resolution.x && r.y <= max_resolution.y)
-        .collect();
-    candidates.sort_by_key(|r| (r.x, r.y));
-    candidates
-        .iter()
-        .copied()
-        .find(|r| r.x >= min_width)
-        .or_else(|| candidates.last().copied())
 }
 
 /// Whether a remembered optimized resolution should be applied on connect: only if it is larger
@@ -167,192 +242,334 @@ pub fn pick_best_mode(
         })
 }
 
-/// Manages temporary Windows primary-monitor resolution switching ("Use optimal resolution") with
-/// crash-safe backup persistence and automatic restoration on drop.
+/// Manages temporary per-monitor Windows resolution and DPI scaling changes with crash-safe
+/// backup persistence and automatic restoration on drop.
 pub struct DisplayModeController {
     config_dir: PathBuf,
-    saved_original: Option<SavedDisplayMode>,
-    applied_target: Option<UVec2>,
+    saved_originals: BTreeMap<String, SavedDisplayMode>,
+    applied_targets: BTreeMap<String, UVec2>,
 }
 
 impl DisplayModeController {
     pub fn new(config_dir: PathBuf) -> Self {
         let mut ctrl = Self {
             config_dir,
-            saved_original: None,
-            applied_target: None,
+            saved_originals: BTreeMap::new(),
+            applied_targets: BTreeMap::new(),
         };
-        ctrl.recover_stale_backup();
+        ctrl.recover_stale_backups();
         ctrl
     }
 
-    /// If a previous streamer process crashed while a temporary resolution was active, restore the
-    /// persisted original display mode before applying any new settings.
-    fn recover_stale_backup(&mut self) {
-        let Some(stale) = read_backup(&self.config_dir) else {
+    /// If a previous streamer process crashed while temporary display modes were active, restore
+    /// all persisted original display modes (and DPI scaling) before applying new settings.
+    fn recover_stale_backups(&mut self) {
+        let stale = read_backups(&self.config_dir);
+        if stale.is_empty() {
             return;
-        };
-        warn!(
-            "Found stale display mode backup for {} ({}x{}@{}Hz); restoring original resolution",
-            stale.device_name, stale.width, stale.height, stale.refresh_hz
-        );
-        if let Err(e) = platform::apply_mode(&stale) {
-            warn!("Failed to restore stale display mode backup: {e:#}");
         }
-        remove_backup(&self.config_dir);
+        for orig in stale.values() {
+            warn!(
+                "Found stale display mode backup for {} ({}x{}@{}Hz, DPI {:?}); restoring original",
+                orig.device_name, orig.width, orig.height, orig.refresh_hz, orig.dpi_percent
+            );
+            if let Err(e) = platform::apply_mode(orig) {
+                warn!(
+                    "Failed to restore stale display mode backup for {}: {e:#}",
+                    orig.device_name
+                );
+            }
+            if let Some(dpi) = orig.dpi_percent
+                && let Err(e) = platform::set_dpi_percent(&orig.device_name, dpi)
+            {
+                warn!(
+                    "Failed to restore stale DPI scaling for {}: {e:#}",
+                    orig.device_name
+                );
+            }
+        }
+        remove_backups(&self.config_dir);
     }
 
-    /// Applies `target` resolution on the primary display. Returns `Ok(true)` if the OS display
-    /// mode actually changed (so callers know to re-enumerate monitors / reconfigure the atlas).
-    pub fn apply_optimal(&mut self, target: UVec2) -> Result<bool> {
-        if target.x < 640 || target.y < 480 {
-            bail!("Invalid optimal resolution {}x{}", target.x, target.y);
+    /// Returns the baseline resolution for `device_name` (the backed-up original if modified,
+    /// otherwise its current OS resolution).
+    pub fn original_resolution(&self, device_name: &str) -> Option<UVec2> {
+        if let Some(orig) = self.saved_originals.get(device_name) {
+            return Some(UVec2::new(orig.width, orig.height));
         }
-        if self.applied_target == Some(target) {
+        let cur = platform::query_monitor_mode(device_name).ok()?;
+        Some(UVec2::new(cur.width, cur.height))
+    }
+
+    /// Builds [`MonitorResolutionState`] for a monitor to attach to `CaptureSourceInfo`.
+    pub fn monitor_resolution_state(&self, device_name: &str) -> Option<MonitorResolutionState> {
+        let original_resolution = self.original_resolution(device_name)?;
+        let supported = monitor_supported_resolutions(device_name);
+        let available_resolutions = same_aspect_modes_from(&supported, original_resolution);
+        Some(MonitorResolutionState {
+            original_resolution,
+            available_resolutions,
+        })
+    }
+
+    /// Applies `target` resolution on `device_name`. Returns `Ok(true)` if the OS display mode
+    /// actually changed.
+    pub fn apply_resolution(
+        &mut self,
+        device_name: &str,
+        target: UVec2,
+        adjust_dpi: bool,
+    ) -> Result<bool> {
+        if target.x < 640 || target.y < 480 {
+            bail!("Invalid resolution {}x{}", target.x, target.y);
+        }
+        if self.applied_targets.get(device_name) == Some(&target) {
             return Ok(false);
         }
 
-        let current = platform::query_primary_mode()?;
-        let original = match &self.saved_original {
+        let current = platform::query_monitor_mode(device_name)?;
+        let original = match self.saved_originals.get(device_name) {
             Some(orig) => orig.clone(),
             None => {
                 if current.width == target.x && current.height == target.y {
-                    // Already at target resolution; nothing to change or restore.
-                    self.applied_target = Some(target);
                     return Ok(false);
                 }
                 current.clone()
             }
         };
 
-        // If the user switched back to the original resolution, restore directly.
+        // Switching back to the original resolution restores both mode and DPI directly.
         if original.width == target.x && original.height == target.y {
-            return self.restore();
+            return self.restore_monitor(device_name);
         }
 
-        let supported = platform::enumerate_modes(&original.device_name)?;
+        let supported = platform::enumerate_modes(device_name)?;
         let (w, h, hz, bpp) =
             pick_best_mode(&supported, target, original.refresh_hz, original.bits_per_pel)
                 .ok_or_else(|| {
                     anyhow!(
-                        "Primary monitor {} does not support {}x{}",
-                        original.device_name,
+                        "Monitor {} does not support {}x{}",
+                        device_name,
                         target.x,
                         target.y
                     )
                 })?;
 
-        if self.saved_original.is_none() {
-            write_backup(&self.config_dir, &original)?;
-            self.saved_original = Some(original.clone());
+        let newly_saved = !self.saved_originals.contains_key(device_name);
+        if newly_saved {
+            self.saved_originals
+                .insert(device_name.to_owned(), original.clone());
+            write_backups(&self.config_dir, &self.saved_originals)?;
         }
 
         let next_mode = SavedDisplayMode {
-            device_name: original.device_name.clone(),
+            device_name: device_name.to_owned(),
             width: w,
             height: h,
             refresh_hz: hz,
             bits_per_pel: bpp,
+            dpi_percent: original.dpi_percent,
         };
         if let Err(e) = platform::apply_mode(&next_mode) {
-            if self.applied_target.is_none() {
-                self.saved_original = None;
-                remove_backup(&self.config_dir);
+            if newly_saved {
+                self.saved_originals.remove(device_name);
+                let _ = write_backups(&self.config_dir, &self.saved_originals);
             }
             return Err(e);
         }
 
-        self.applied_target = Some(target);
+        self.applied_targets.insert(device_name.to_owned(), target);
+
+        if let Some(orig_dpi) = original.dpi_percent {
+            let desired_dpi = if adjust_dpi {
+                platform::apply_proportional_dpi(device_name, orig_dpi, original.width, w)
+            } else {
+                platform::set_dpi_percent(device_name, orig_dpi).map(|()| orig_dpi)
+            };
+            if let Err(e) = desired_dpi {
+                warn!("Adjusting DPI scaling for {device_name} failed: {e:#}");
+            }
+        }
+
         info!(
-            "Switched primary display {} from {}x{}@{}Hz to {}x{}@{}Hz (Use optimal resolution)",
-            original.device_name,
-            original.width,
-            original.height,
-            original.refresh_hz,
-            w,
-            h,
-            hz
+            "Switched display {} from {}x{}@{}Hz to {}x{}@{}Hz",
+            device_name, original.width, original.height, original.refresh_hz, w, h, hz
         );
         Ok(true)
     }
 
-    /// Raises the primary monitor resolution for a VR panel that needs `min_width` desktop pixels.
-    /// Returns the resolution that is now active if it changed, `Ok(None)` if nothing larger fits.
-    pub fn raise_to_width(
+    /// Adjusts `device_name` to the best supported resolution for `target_width` (bounded below
+    /// by the monitor's original resolution and above by `max_resolution`).
+    /// Returns `Ok(Some((new_res, is_original)))` when the display mode changed.
+    pub fn optimize_monitor(
         &mut self,
-        min_width: u32,
+        device_name: &str,
+        target_width: u32,
         max_resolution: UVec2,
-    ) -> Result<Option<UVec2>> {
-        let current = platform::query_primary_mode()?;
+        adjust_dpi: bool,
+    ) -> Result<Option<(UVec2, bool)>> {
+        let current = platform::query_monitor_mode(device_name)?;
         let current_res = UVec2::new(current.width, current.height);
-        let Some(target) = pick_raised_resolution(
-            &primary_supported_resolutions(),
-            current_res,
-            min_width,
-            max_resolution,
-        ) else {
+        let original_res = self
+            .saved_originals
+            .get(device_name)
+            .map(|o| UVec2::new(o.width, o.height))
+            .unwrap_or(current_res);
+        let supported = monitor_supported_resolutions(device_name);
+        let Some(target) =
+            pick_optimal_resolution(&supported, original_res, target_width, max_resolution)
+        else {
             return Ok(None);
         };
-        if self.apply_optimal(target)? {
-            Ok(Some(target))
+        if target == current_res {
+            return Ok(None);
+        }
+        let changed = self.apply_resolution(device_name, target, adjust_dpi)?;
+        if changed {
+            Ok(Some((target, target == original_res)))
         } else {
             Ok(None)
         }
     }
 
-    /// Re-applies a previously optimized resolution when a headset connects. Never lowers the
-    /// current resolution and skips modes the monitor no longer offers (e.g. DSR turned off).
-    /// Returns `Ok(true)` if the display mode changed.
-    pub fn apply_saved_optimized(&mut self, saved: UVec2) -> Result<bool> {
-        let current = platform::query_primary_mode()?;
+    /// Re-applies a previously optimized resolution for `device_name` when a headset connects.
+    /// Never lowers the current resolution and skips modes the monitor no longer offers.
+    pub fn apply_saved_optimized(
+        &mut self,
+        device_name: &str,
+        saved: UVec2,
+        adjust_dpi: bool,
+    ) -> Result<bool> {
+        let current = platform::query_monitor_mode(device_name)?;
         if !should_apply_saved(
             saved,
             UVec2::new(current.width, current.height),
-            &primary_supported_resolutions(),
+            &monitor_supported_resolutions(device_name),
         ) {
             return Ok(false);
         }
-        self.apply_optimal(saved)
+        self.apply_resolution(device_name, saved, adjust_dpi)
     }
 
-    /// Restores the original display mode if it was changed. Returns `Ok(true)` if restored.
-    pub fn restore(&mut self) -> Result<bool> {
-        self.applied_target = None;
-        let Some(original) = self.saved_original.take() else {
+    /// Updates Windows DPI scaling on all currently modified monitors when the user toggles
+    /// `auto_adjust_dpi_scaling` mid-session.
+    pub fn sync_dpi_scaling(&self, adjust_dpi: bool) {
+        for (device_name, original) in &self.saved_originals {
+            let Some(orig_dpi) = original.dpi_percent else {
+                continue;
+            };
+            let Some(&target) = self.applied_targets.get(device_name) else {
+                continue;
+            };
+            let res = if adjust_dpi {
+                platform::apply_proportional_dpi(device_name, orig_dpi, original.width, target.x)
+                    .map(|_| ())
+            } else {
+                platform::set_dpi_percent(device_name, orig_dpi)
+            };
+            if let Err(e) = res {
+                warn!("Updating DPI scaling for {device_name} failed: {e:#}");
+            }
+        }
+    }
+
+    /// Restores a single monitor's original display mode and DPI scaling.
+    pub fn restore_monitor(&mut self, device_name: &str) -> Result<bool> {
+        self.applied_targets.remove(device_name);
+        let Some(original) = self.saved_originals.remove(device_name) else {
             return Ok(false);
         };
-        let res = platform::apply_mode(&original);
-        remove_backup(&self.config_dir);
-        res?;
+        let mode_res = platform::apply_mode(&original);
+        if let Some(dpi) = original.dpi_percent
+            && let Err(e) = platform::set_dpi_percent(&original.device_name, dpi)
+        {
+            warn!(
+                "Failed to restore DPI scaling for {}: {e:#}",
+                original.device_name
+            );
+        }
+        let _ = write_backups(&self.config_dir, &self.saved_originals);
+        mode_res?;
         info!(
-            "Restored primary display {} to {}x{}@{}Hz",
-            original.device_name, original.width, original.height, original.refresh_hz
+            "Restored display {} to {}x{}@{}Hz (DPI {:?})",
+            original.device_name,
+            original.width,
+            original.height,
+            original.refresh_hz,
+            original.dpi_percent
         );
         Ok(true)
+    }
+
+    /// Restores all modified monitors to their original display modes and DPI scaling.
+    pub fn restore_all(&mut self) -> Result<bool> {
+        let devices: Vec<String> = self.saved_originals.keys().cloned().collect();
+        let mut any_restored = false;
+        let mut last_err = None;
+        for device in devices {
+            match self.restore_monitor(&device) {
+                Ok(true) => any_restored = true,
+                Ok(false) => {}
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if let Some(e) = last_err {
+            return Err(e);
+        }
+        Ok(any_restored)
     }
 }
 
 impl Drop for DisplayModeController {
     fn drop(&mut self) {
-        if let Err(e) = self.restore() {
-            warn!("Failed to restore primary display resolution on exit: {e:#}");
+        if let Err(e) = self.restore_all() {
+            warn!("Failed to restore display resolutions on exit: {e:#}");
         }
     }
 }
 
 #[cfg(windows)]
 mod platform {
-    use super::SavedDisplayMode;
+    use super::{SavedDisplayMode, WINDOWS_DPI_SCALES, target_dpi_percent};
     use alvr_common::anyhow::{Result, anyhow, bail};
     use windows::{
-        Win32::Graphics::Gdi::{
-            CDS_FULLSCREEN, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
-            DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW, DM_BITSPERPEL, DM_DISPLAYFREQUENCY,
-            DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE,
-            EnumDisplayDevicesW, EnumDisplaySettingsW,
+        Win32::{
+            Devices::Display::{
+                DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+                DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+                DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
+                DisplayConfigSetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
+                QueryDisplayConfig,
+            },
+            Foundation::{ERROR_SUCCESS, LUID},
+            Graphics::Gdi::{
+                CDS_FULLSCREEN, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
+                DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW,
+                DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
+                ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE, EnumDisplayDevicesW,
+                EnumDisplaySettingsW,
+            },
         },
         core::PCWSTR,
     };
+
+    // Undocumented but stable Windows 10/11 DisplayConfig DPI scale info types.
+    const DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE: i32 = -3;
+    const DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE: i32 = -4;
+
+    #[repr(C)]
+    struct DisplayConfigSourceDpiScaleGet {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        min_scale_rel: i32,
+        cur_scale_rel: i32,
+        max_scale_rel: i32,
+    }
+
+    #[repr(C)]
+    struct DisplayConfigSourceDpiScaleSet {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        scale_rel: i32,
+    }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -363,7 +580,9 @@ mod platform {
         String::from_utf16_lossy(&buf[..len])
     }
 
-    fn find_primary_device_name() -> Result<String> {
+    /// Enumerates all active Windows display devices as `(device_name, is_primary)`.
+    pub fn enumerate_active_monitors() -> Result<Vec<(String, bool)>> {
+        let mut out = Vec::new();
         let mut idx = 0u32;
         loop {
             let mut dd = DISPLAY_DEVICEW {
@@ -373,17 +592,158 @@ mod platform {
             if !unsafe { EnumDisplayDevicesW(None, idx, &mut dd, 0) }.as_bool() {
                 break;
             }
-            if (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE).0 != 0 {
-                return Ok(from_wide_null(&dd.DeviceName));
+            if (dd.StateFlags & DISPLAY_DEVICE_ACTIVE).0 != 0 {
+                let name = from_wide_null(&dd.DeviceName);
+                let is_primary = (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE).0 != 0;
+                out.push((name, is_primary));
             }
             idx += 1;
         }
-        bail!("No primary Windows display device found")
+        // Keep primary monitor first for consistent UI ordering.
+        out.sort_by_key(|(name, is_primary)| (!*is_primary, name.clone()));
+        Ok(out)
     }
 
-    pub fn query_primary_mode() -> Result<SavedDisplayMode> {
-        let device_name = find_primary_device_name()?;
-        let wide = to_wide_null(&device_name);
+    fn find_display_config_source(device_name: &str) -> Result<(LUID, u32)> {
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        let err = unsafe {
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+        };
+        if err != ERROR_SUCCESS {
+            bail!("GetDisplayConfigBufferSizes failed with error {}", err.0);
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        let err = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        if err != ERROR_SUCCESS {
+            bail!("QueryDisplayConfig failed with error {}", err.0);
+        }
+        paths.truncate(path_count as usize);
+
+        for path in &paths {
+            let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                    size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                    adapterId: path.sourceInfo.adapterId,
+                    id: path.sourceInfo.id,
+                },
+                ..Default::default()
+            };
+            let status = unsafe {
+                DisplayConfigGetDeviceInfo(
+                    &mut src_name.header as *mut DISPLAYCONFIG_DEVICE_INFO_HEADER,
+                )
+            };
+            if status == 0 && from_wide_null(&src_name.viewGdiDeviceName) == device_name {
+                return Ok((path.sourceInfo.adapterId, path.sourceInfo.id));
+            }
+        }
+        bail!("DisplayConfig source not found for {device_name}")
+    }
+
+    fn query_dpi_scale_info(device_name: &str) -> Result<(LUID, u32, i32, i32, i32)> {
+        let (adapter_id, source_id) = find_display_config_source(device_name)?;
+        let mut info = DisplayConfigSourceDpiScaleGet {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE),
+                size: std::mem::size_of::<DisplayConfigSourceDpiScaleGet>() as u32,
+                adapterId: adapter_id,
+                id: source_id,
+            },
+            min_scale_rel: 0,
+            cur_scale_rel: 0,
+            max_scale_rel: 0,
+        };
+        let status = unsafe {
+            DisplayConfigGetDeviceInfo(&mut info.header as *mut DISPLAYCONFIG_DEVICE_INFO_HEADER)
+        };
+        if status != 0 {
+            bail!("DisplayConfigGetDeviceInfo(GET_DPI_SCALE) failed with code {status}");
+        }
+        Ok((
+            adapter_id,
+            source_id,
+            info.min_scale_rel,
+            info.cur_scale_rel,
+            info.max_scale_rel,
+        ))
+    }
+
+    pub fn query_dpi_percent(device_name: &str) -> Option<u32> {
+        let (_, _, min_rel, cur_rel, _) = query_dpi_scale_info(device_name).ok()?;
+        let rec_idx = -min_rel;
+        let idx = (rec_idx + cur_rel).clamp(0, WINDOWS_DPI_SCALES.len() as i32 - 1) as usize;
+        Some(WINDOWS_DPI_SCALES[idx])
+    }
+
+    pub fn set_dpi_percent(device_name: &str, percent: u32) -> Result<()> {
+        let (adapter_id, source_id, min_rel, _, max_rel) = query_dpi_scale_info(device_name)?;
+        let rec_idx = -min_rel;
+        let max_idx = (rec_idx + max_rel).clamp(0, WINDOWS_DPI_SCALES.len() as i32 - 1) as usize;
+        let target_idx = WINDOWS_DPI_SCALES[..=max_idx]
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, &p)| p.abs_diff(percent))
+            .map(|(i, _)| i as i32)
+            .unwrap_or(rec_idx);
+        let scale_rel = target_idx - rec_idx;
+        let set_req = DisplayConfigSourceDpiScaleSet {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE),
+                size: std::mem::size_of::<DisplayConfigSourceDpiScaleSet>() as u32,
+                adapterId: adapter_id,
+                id: source_id,
+            },
+            scale_rel,
+        };
+        let status = unsafe {
+            DisplayConfigSetDeviceInfo(
+                &set_req.header as *const DISPLAYCONFIG_DEVICE_INFO_HEADER,
+            )
+        };
+        if status != 0 {
+            bail!(
+                "DisplayConfigSetDeviceInfo(SET_DPI_SCALE -> {percent}%) failed with code {status}"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn apply_proportional_dpi(
+        device_name: &str,
+        original_dpi_percent: u32,
+        original_width: u32,
+        target_width: u32,
+    ) -> Result<u32> {
+        let (_, _, min_rel, _, max_rel) = query_dpi_scale_info(device_name)?;
+        let rec_idx = -min_rel;
+        let max_idx = (rec_idx + max_rel).clamp(0, WINDOWS_DPI_SCALES.len() as i32 - 1) as usize;
+        let min_pct = WINDOWS_DPI_SCALES[0];
+        let max_pct = WINDOWS_DPI_SCALES[max_idx];
+        let next_dpi = target_dpi_percent(
+            original_dpi_percent,
+            original_width,
+            target_width,
+            min_pct,
+            max_pct,
+        );
+        set_dpi_percent(device_name, next_dpi)?;
+        Ok(next_dpi)
+    }
+
+    pub fn query_monitor_mode(device_name: &str) -> Result<SavedDisplayMode> {
+        let wide = to_wide_null(device_name);
         let mut dm = DEVMODEW {
             dmSize: std::mem::size_of::<DEVMODEW>() as u16,
             ..Default::default()
@@ -396,11 +756,12 @@ mod platform {
             ));
         }
         Ok(SavedDisplayMode {
-            device_name,
+            device_name: device_name.to_owned(),
             width: dm.dmPelsWidth,
             height: dm.dmPelsHeight,
             refresh_hz: dm.dmDisplayFrequency,
             bits_per_pel: dm.dmBitsPerPel,
+            dpi_percent: query_dpi_percent(device_name),
         })
     }
 
@@ -515,12 +876,29 @@ mod platform {
     use super::SavedDisplayMode;
     use alvr_common::anyhow::{Result, bail};
 
-    pub fn query_primary_mode() -> Result<SavedDisplayMode> {
-        bail!("Use optimal resolution is currently supported on Windows only")
+    pub fn enumerate_active_monitors() -> Result<Vec<(String, bool)>> {
+        Ok(Vec::new())
+    }
+
+    pub fn query_monitor_mode(_device_name: &str) -> Result<SavedDisplayMode> {
+        bail!("Display resolution optimization is currently supported on Windows only")
     }
 
     pub fn enumerate_modes(_device_name: &str) -> Result<Vec<(u32, u32, u32, u32)>> {
         Ok(Vec::new())
+    }
+
+    pub fn set_dpi_percent(_device_name: &str, _percent: u32) -> Result<()> {
+        bail!("DPI scaling adjustment is currently supported on Windows only")
+    }
+
+    pub fn apply_proportional_dpi(
+        _device_name: &str,
+        original_dpi_percent: u32,
+        _original_width: u32,
+        _target_width: u32,
+    ) -> Result<u32> {
+        Ok(original_dpi_percent)
     }
 
     pub fn open_nvidia_control_panel() -> Result<()> {
@@ -528,13 +906,27 @@ mod platform {
     }
 
     pub fn apply_mode(_mode: &SavedDisplayMode) -> Result<()> {
-        bail!("Use optimal resolution is currently supported on Windows only")
+        bail!("Display resolution optimization is currently supported on Windows only")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_dpi_percent_picks_nearest_windows_step() {
+        // 1080p@100% -> 1440p (1.333x) -> 125% (closest to 133%)
+        assert_eq!(target_dpi_percent(100, 1920, 2560, 100, 300), 125);
+        // 1080p@100% -> 1620p (1.50x) -> 150%
+        assert_eq!(target_dpi_percent(100, 1920, 2880, 100, 300), 150);
+        // 1080p@100% -> 4K (2.00x) -> 200%
+        assert_eq!(target_dpi_percent(100, 1920, 3840, 100, 300), 200);
+        // 1080p@125% -> 4K (2.00x) -> 250%
+        assert_eq!(target_dpi_percent(125, 1920, 3840, 100, 300), 250);
+        // Respects max_percent cap
+        assert_eq!(target_dpi_percent(150, 1920, 3840, 100, 225), 225);
+    }
 
     #[test]
     fn pick_best_mode_prefers_closest_refresh_rate() {
@@ -559,57 +951,6 @@ mod tests {
     }
 
     #[test]
-    fn raised_resolution_respects_aspect_caps_and_never_lowers() {
-        let supported = [
-            UVec2::new(1280, 720),
-            UVec2::new(1280, 1024),
-            UVec2::new(1920, 1080),
-            UVec2::new(2560, 1440),
-            UVec2::new(2880, 1620),
-            UVec2::new(3840, 2160),
-        ];
-        let cur = UVec2::new(1920, 1080);
-        let atlas = UVec2::new(3840, 2160);
-        // Smallest mode satisfying the request.
-        assert_eq!(
-            pick_raised_resolution(&supported, cur, 2300, atlas),
-            Some(UVec2::new(2560, 1440))
-        );
-        // Request above every mode -> largest allowed.
-        assert_eq!(
-            pick_raised_resolution(&supported, cur, 9000, atlas),
-            Some(UVec2::new(3840, 2160))
-        );
-        // Atlas cap wins over the monitor's largest mode.
-        assert_eq!(
-            pick_raised_resolution(&supported, cur, 9000, UVec2::new(2560, 1440)),
-            Some(UVec2::new(2560, 1440))
-        );
-        // Already large enough / nothing bigger -> no change (never lowers).
-        assert_eq!(
-            pick_raised_resolution(&supported, UVec2::new(3840, 2160), 9000, atlas),
-            None
-        );
-        // Different aspect ratio modes are ignored.
-        assert_eq!(
-            pick_raised_resolution(&supported, UVec2::new(1280, 1024), 2000, atlas),
-            None
-        );
-    }
-
-    #[test]
-    #[ignore = "diagnostic: reads the live primary monitor modes"]
-    fn print_live_higher_resolution_availability() {
-        let dir = std::env::temp_dir().join("alvr_display_mode_live_probe");
-        eprintln!("primary modes = {:?}", primary_supported_resolutions());
-        eprintln!("current = {:?}", platform::query_primary_mode().ok());
-        eprintln!(
-            "availability(4K cap) = {:?}",
-            higher_primary_resolution_availability(&dir, UVec2::new(3840, 2160))
-        );
-    }
-
-    #[test]
     fn higher_resolution_classification_distinguishes_atlas_limit() {
         let modes = [
             UVec2::new(1920, 1080),
@@ -621,12 +962,10 @@ mod tests {
             classify_higher_resolution(&modes, cur, UVec2::new(3840, 2160)),
             HigherResolutionAvailability::Available
         );
-        // Atlas capped at 1080p: larger modes exist but are blocked; suggest the smallest.
         assert_eq!(
             classify_higher_resolution(&modes, cur, UVec2::new(1920, 1080)),
             HigherResolutionAvailability::BlockedByAtlasLimit(UVec2::new(2560, 1440))
         );
-        // Monitor offers nothing larger.
         assert_eq!(
             classify_higher_resolution(&modes[..1], cur, UVec2::new(3840, 2160)),
             HigherResolutionAvailability::NoHigherMode
@@ -638,31 +977,45 @@ mod tests {
         let supported = [UVec2::new(1920, 1080), UVec2::new(2560, 1440)];
         let cur = UVec2::new(1920, 1080);
         assert!(should_apply_saved(UVec2::new(2560, 1440), cur, &supported));
-        // Never lowers.
         assert!(!should_apply_saved(cur, UVec2::new(2560, 1440), &supported));
         assert!(!should_apply_saved(cur, cur, &supported));
-        // Mode no longer offered (e.g. DSR disabled since).
         assert!(!should_apply_saved(UVec2::new(3840, 2160), cur, &supported));
     }
 
     #[test]
-    fn backup_roundtrip_and_cleanup() {
+    fn backups_roundtrip_multiple_monitors_and_cleanup() {
         let dir = std::env::temp_dir().join(format!(
             "alvr_display_mode_backup_test_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
-        let saved = SavedDisplayMode {
-            device_name: r"\\.\DISPLAY1".to_owned(),
-            width: 2560,
-            height: 1440,
-            refresh_hz: 144,
-            bits_per_pel: 32,
-        };
-        write_backup(&dir, &saved).unwrap();
-        assert_eq!(read_backup(&dir), Some(saved));
-        remove_backup(&dir);
-        assert_eq!(read_backup(&dir), None);
+        let mut map = BTreeMap::new();
+        map.insert(
+            r"\\.\DISPLAY1".to_owned(),
+            SavedDisplayMode {
+                device_name: r"\\.\DISPLAY1".to_owned(),
+                width: 1920,
+                height: 1080,
+                refresh_hz: 144,
+                bits_per_pel: 32,
+                dpi_percent: Some(100),
+            },
+        );
+        map.insert(
+            r"\\.\DISPLAY2".to_owned(),
+            SavedDisplayMode {
+                device_name: r"\\.\DISPLAY2".to_owned(),
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                bits_per_pel: 32,
+                dpi_percent: Some(125),
+            },
+        );
+        write_backups(&dir, &map).unwrap();
+        assert_eq!(read_backups(&dir), map);
+        remove_backups(&dir);
+        assert!(read_backups(&dir).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }
