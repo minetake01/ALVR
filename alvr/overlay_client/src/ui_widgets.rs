@@ -43,6 +43,8 @@ pub struct GlobalOverlayPrefs {
     pub keyboard_layout: KeyboardLayout,
     pub keyboard_scale: f32,
     pub keyboard_auto_hide: bool,
+    /// Opt-in: re-center world panels in front of the head whenever the overlay is shown again.
+    pub auto_recenter_on_show: bool,
     pub notifications_enabled: bool,
     pub notification_scale: f32,
     pub notification_pos: NotifPosition,
@@ -80,6 +82,7 @@ impl GlobalOverlayPrefs {
             keyboard_layout: KeyboardLayout::Ansi,
             keyboard_scale: 1.0,
             keyboard_auto_hide: true,
+            auto_recenter_on_show: false,
             notifications_enabled: true,
             notification_scale: 1.0,
             notification_pos: NotifPosition::TopRight,
@@ -356,6 +359,7 @@ pub enum GlobalSettingsAction {
     SetKeyboardMode(KeyboardMode),
     SetKeyboardLayout(KeyboardLayout),
     SetKeyboardAutoHide(bool),
+    SetAutoRecenterOnShow(bool),
     ToggleKeyboardNow,
     ToggleNumpadNow,
     SetNotificationsEnabled(bool),
@@ -2651,6 +2655,13 @@ pub fn build_global_settings_buttons(
                     "Instant",
                     if prefs.reduced_motion { ButtonStyle::Active } else { ButtonStyle::Subtle },
                     GlobalSettingsAction::SetReducedMotion(true),
+                ),
+                // Left Col: Re-center panels when the overlay is shown again (opt-in)
+                UiButton::simple(
+                    [0.035, 0.895, 0.485, 0.965],
+                    if prefs.auto_recenter_on_show { "Recenter on Show: On" } else { "Recenter on Show: Off" },
+                    if prefs.auto_recenter_on_show { ButtonStyle::Active } else { ButtonStyle::Subtle },
+                    GlobalSettingsAction::SetAutoRecenterOnShow(!prefs.auto_recenter_on_show),
                 ),
                 // Right Col: Pointer Smoothing + Scroll Speed + UI Feedback toggles
                 UiButton {

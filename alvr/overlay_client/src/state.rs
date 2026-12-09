@@ -1078,6 +1078,9 @@ impl OverlayManager {
             if self.panels.is_empty() {
                 self.add_primary_panel(head_pose);
             } else {
+                if self.prefs.auto_recenter_on_show {
+                    self.recenter_world_panels(head_pose);
+                }
                 self.sync_active_tiles();
                 self.update_streaming_state();
             }
@@ -2970,6 +2973,15 @@ impl OverlayManager {
                 self.prefs.keyboard_auto_hide = v;
                 prefs_changed = true;
             }
+            GlobalSettingsAction::SetAutoRecenterOnShow(enabled) => {
+                self.prefs.auto_recenter_on_show = enabled;
+                prefs_changed = true;
+                cue = if enabled {
+                    UiFeedbackCue::ToggleOn
+                } else {
+                    UiFeedbackCue::ToggleOff
+                };
+            }
             GlobalSettingsAction::ToggleKeyboardNow => {
                 self.toggle_keyboard(head_pose);
                 cue = if self.keyboard_open {
@@ -3883,6 +3895,7 @@ impl OverlayManager {
                 self.prefs.keyboard_layout as u64,
                 (self.prefs.keyboard_scale * 100.0) as u64,
                 self.prefs.keyboard_auto_hide as u64,
+                self.prefs.auto_recenter_on_show as u64,
                 self.prefs.notifications_enabled as u64,
                 (self.prefs.notification_scale * 100.0) as u64,
                 self.prefs.notification_pos as u64,
@@ -4646,6 +4659,45 @@ mod tests {
             (mgr.panels[0].local_pose.position - saved_pose.position).length() > 0.5,
             "explicit recenter should relocate world panel"
         );
+    }
+
+    #[test]
+    fn auto_recenter_on_show_is_opt_in() {
+        let head = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(0.0, 1.6, 0.0),
+        };
+        let turned_head = Pose {
+            orientation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            position: Vec3::new(0.5, 1.6, 0.5),
+        };
+
+        for enabled in [false, true] {
+            let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
+            mgr.handle_server_packet(
+                OverlayServerPacket::AvailableSources(vec![CaptureSourceInfo {
+                    id: CaptureSourceId::Monitor {
+                        index: 0,
+                        device_name: "DISPLAY1".into(),
+                    },
+                    title: "Display 1".into(),
+                    resolution: UVec2::new(1920, 1080),
+                    is_primary: true,
+                }]),
+                head,
+            );
+            assert!(!mgr.prefs.auto_recenter_on_show);
+            mgr.prefs.auto_recenter_on_show = enabled;
+            mgr.toggle_visibility(head);
+            assert_eq!(mgr.panels.len(), 1);
+            let saved = mgr.panels[0].local_pose.position;
+            mgr.toggle_visibility(head);
+            assert!(!mgr.is_visible());
+            mgr.toggle_visibility(turned_head);
+            assert!(mgr.is_visible());
+            let moved = (mgr.panels[0].local_pose.position - saved).length() > 0.5;
+            assert_eq!(moved, enabled);
+        }
     }
 
     #[test]
