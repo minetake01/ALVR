@@ -432,11 +432,14 @@ dependencies = [
  "cc",
  "chrono",
  "cpal",
+ "flate2",
+ "libloading 0.8.9",
  "serde",
  "serde_json",
+ "sha2",
+ "tar",
  "ureq",
  "windows 0.62.2",
- "zip",
 ]
 
 [[package]]

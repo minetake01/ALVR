@@ -1,8 +1,6 @@
 use alvr_common::{glam::UVec2, parking_lot::Mutex};
 use alvr_gui_common::theme;
-use alvr_overlay_protocol::{
-    OverlayHostConfig, VoiceLanguage, VoiceModelEngine, VoiceModelId,
-};
+use alvr_overlay_protocol::{OverlayHostConfig, VoiceLanguage, VoiceModelId};
 use alvr_overlay_server::{
     display_mode::{
         HigherResolutionAvailability, MonitorDisplayStatus, enumerate_monitor_display_statuses,
@@ -11,7 +9,7 @@ use alvr_overlay_server::{
     host_config::{host_config_modified_time, load_host_config, save_host_config},
     voice::{
         MicRecorder, delete_model, download_model, is_model_installed, list_input_devices,
-        models_root, transcribe_wav,
+        models_root, runtime_label, transcribe_samples,
     },
 };
 use eframe::egui::{self, Color32, ComboBox, Frame, Grid, Margin, ProgressBar, RichText, ScrollArea, Slider, Ui};
@@ -546,6 +544,14 @@ impl OverlayTab {
                     ui.add_space(10.0);
                     ui.label(
                         RichText::new(format!(
+                            "Runtime: {} (runs fully on this PC, GPU when available)",
+                            runtime_label()
+                        ))
+                        .size(12.0)
+                        .color(Color32::from_rgb(150, 160, 175)),
+                    );
+                    ui.label(
+                        RichText::new(format!(
                             "Models directory: {}",
                             models_root(&self.config_dir).display()
                         ))
@@ -577,7 +583,7 @@ impl OverlayTab {
                         .spacing([14.0, 8.0])
                         .show(ui, |ui| {
                             ui.strong("Model");
-                            ui.strong("Engine");
+                            ui.strong("Family");
                             ui.strong("Languages");
                             ui.strong("Size");
                             ui.strong("Status / Action");
@@ -588,10 +594,7 @@ impl OverlayTab {
                                 let active = installed && self.config.voice_model == Some(model);
 
                                 ui.label(model.display_name());
-                                ui.label(match model.engine() {
-                                    VoiceModelEngine::WhisperCpp => "whisper.cpp",
-                                    VoiceModelEngine::Phonon => "Phonon (Python)",
-                                });
+                                ui.label(model.family_label());
                                 ui.label(model.languages_label());
                                 ui.label(model.size_label());
 
@@ -660,42 +663,34 @@ impl OverlayTab {
                                 && let Some(rec) = self.test_recorder.take()
                                 && let Some(model) = active_ready
                             {
-                                let wav = std::env::temp_dir().join("alvr_overlay_dash_test.wav");
-                                match rec.stop_and_write_wav(&wav) {
-                                    Ok(_) => {
-                                        let tv = Arc::clone(&self.test_voice);
-                                        {
-                                            let mut l = tv.lock();
-                                            l.busy = true;
-                                            l.status = "Transcribing...".into();
-                                            l.error = None;
-                                        }
-                                        let dir = self.config_dir.clone();
-                                        let lang = self.config.voice_language;
-                                        let ctx = ui.ctx().clone();
-                                        thread::spawn(move || {
-                                            let res = transcribe_wav(&dir, model, lang, &wav);
-                                            let _ = std::fs::remove_file(&wav);
-                                            let mut l = tv.lock();
-                                            l.busy = false;
-                                            match res {
-                                                Ok(text) => {
-                                                    l.status = "Done".into();
-                                                    l.transcript = Some(text);
-                                                }
-                                                Err(e) => {
-                                                    l.status = String::new();
-                                                    l.error = Some(format!("{e:#}"));
-                                                }
-                                            }
-                                            ctx.request_repaint();
-                                        });
-                                    }
-                                    Err(e) => {
-                                        self.test_voice.lock().error =
-                                            Some(format!("Audio write failed: {e:#}"));
-                                    }
+                                let (samples, _secs) = rec.stop_and_take_samples();
+                                let tv = Arc::clone(&self.test_voice);
+                                {
+                                    let mut l = tv.lock();
+                                    l.busy = true;
+                                    l.status = "Transcribing...".into();
+                                    l.error = None;
+                                    l.transcript = None;
                                 }
+                                let dir = self.config_dir.clone();
+                                let lang = self.config.voice_language;
+                                let ctx = ui.ctx().clone();
+                                thread::spawn(move || {
+                                    let res = transcribe_samples(&dir, model, lang, &samples);
+                                    let mut l = tv.lock();
+                                    l.busy = false;
+                                    match res {
+                                        Ok(text) => {
+                                            l.status = "Done".into();
+                                            l.transcript = Some(text);
+                                        }
+                                        Err(e) => {
+                                            l.status = String::new();
+                                            l.error = Some(format!("{e:#}"));
+                                        }
+                                    }
+                                    ctx.request_repaint();
+                                });
                             }
                             ui.label(RichText::new("Listening...").color(theme::ACCENT));
                         } else {

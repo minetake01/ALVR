@@ -41,7 +41,7 @@ PC VR ゲームを Wi-Fi / USB 経由でスタンドアロン VR ヘッドセッ
 - **スリム操作レール & 2 カラム設定インスペクター**: フォーカス中パネル下部にスリムな `[ソース名 ▾] [⚙] [✕]` レールを配置。`⚙` 押下で 2 カラム設定シート（アンカー・`Pin Always`・`Lock Position`・`Curved Glass`・`View Only`・ドラッグ対応 `Size / Opacity / Brightness / Curvature` スライダー）が展開します。
 - **割り込み可能な高速空間アニメーション**: すべて 220ms 未満の `cubic-bezier(0.23, 1, 0.32, 1)` イーズアウト、トリガー基準（`scale 0.94 → 1.0`）の出現、約 25% 高速な退場、高頻度操作（タイピング・ポインター）は無アニメーションを徹底し、OpenXR コンポジタ GPU 上でゼロ再描画フェードします。
 - **コンパクト 75% / フルサイズ 100% 仮想キーボード（ANSI / JIS 切替）＋ 独立テンキー**: 右上に `PrtSc / Ins / Del`・右下に逆 T 字十字キーを収めた 75% コンパクト配列（独立浮遊 **テンキー** オーバーレイ `[123]` 呼び出し対応）と 100% フルサイズ配列を切替可能。**ANSI（英語）**／**JIS（日本語 109）** 配列の両方に対応し、文字変換は OS 標準の IME をそのまま利用します。さらにホバー時の O(1) ダーティ矩形部分描画・GPU 部分転送により、キーボード操作中のフレームレート低下を解消しています。
-- **オプトイン式ローカル音声入力（Speech-to-Text）**: 初期状態は OFF・事前ダウンロードゼロ。**ALVR Dashboard の `Overlay` タブ** からオプトインを有効にし、**Whisper Small (Q5_1)**・**Whisper Large-v3-Turbo (Q5_0)**・**Kotoba-Whisper v2.0**・**Phonon-2 (EN)**・**Phonon-2.5 (多言語)** など有力なモデルを任意に選んでダウンロード・切替でき、VR キーボードのマイクボタンから音声入力できます。
+- **オプトイン式ローカル音声入力（Speech-to-Text）**: 初期状態は OFF・事前ダウンロードゼロ。**ALVR Dashboard の `Overlay` タブ** からオプトインを有効にし、**Cohere Transcribe 2** / **Transcribe 2 Nano**・**Whisper Large-v3-Turbo (Q5_K_M)**・**Whisper Small (Q8_0)**・**Parakeet TDT 0.6B v3 (Q8_0)**・**Qwen3-ASR 0.6B (Q8_0)** から任意に選んでダウンロード・切替でき、VR キーボードのマイクボタンから音声入力できます。推論はすべてローカルで、固定バージョン（`v0.6.0`）の [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp)（CUDA または Vulkan、CPU へ自動フォールバック）を使います。ランタイムとモデルは必要になったときだけダウンロードし、固定した SHA-256 で検証します。
 - **ALVR Dashboard `Overlay` タブ**: キーボード配列／サイズ、手首視線角度、右クリック方式、上限 FPS、通知設定、マイク選択、オプトイン音声モデルのダウンロード／削除／テストを PC の ALVR Dashboard から一括管理でき、HMD 側とリアルタイム同期します（`overlay_host_config.json`）。
 - **Windows トースト通知転送**: `UserNotificationListener` 経由で Windows の通知を VR 内にトースト表示。
 - **ハンドトラッキング操作**: 人差し指レイによるポインティングと親指・人差し指ピンチによるクリック操作（ヒステリシス付き）。
@@ -96,7 +96,7 @@ ALVR が対応する OpenXR Android ヘッドセット全般で動作します�
 | クレート / ファイル | 役割 |
 | :--- | :--- |
 | `alvr/overlay_protocol` | 通信プロトコル（`OverlayClientPacket` / `OverlayServerPacket`）、パネル・アトラス・ホスト設定・音声入力・システム状態・通知の型定義 |
-| `alvr/overlay_server` | バックエンドトレイト、`AtlasPacker`、`FramePacer`、Annex-B NAL パーサ、Win32 DXGI DD + WGC キャプチャ、NVENC FFI、Win32 入力送出、WASAPI 音量／バッテリー、WinRT 通知、オプトイン音声認識エンジン（`whisper.cpp` / `Phonon-2`・`2.5`） |
+| `alvr/overlay_server` | バックエンドトレイト、`AtlasPacker`、`FramePacer`、Annex-B NAL パーサ、Win32 DXGI DD + WGC キャプチャ、NVENC FFI、Win32 入力送出、WASAPI 音量／バッテリー、WinRT 通知、オプトイン音声認識エンジン（`transcribe.cpp`：Cohere Transcribe 2 / Whisper / Parakeet / Qwen3-ASR） |
 | `alvr/overlay_client` | Quad/Cylinder レイキャスト、`InputMaskState`、`OverlayManager`、O(1) ダーティ矩形キャッシュ付き高速 SDF UI キャンバス（`ui_canvas.rs`）＆ウィジェット（`ui_widgets.rs`）、レイアウト永続化 |
 | `alvr/dashboard` | オーバーレイ設定およびオプトイン音声モデルのダウンロード・管理を行う ALVR Dashboard 専用 `Overlay` タブ |
 | `alvr/graphics/src/overlay.rs` | `OverlayAtlasRenderer`（OES → sRGB ミップマップ付きスワップチェーン）および `OverlayUiRenderer`（`wgpu` ステージング → FBO 描画、Adreno UBWC 安全設計） |

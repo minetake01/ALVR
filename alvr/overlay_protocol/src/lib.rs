@@ -335,86 +335,86 @@ pub enum NotifPosition {
 }
 
 /// Curated opt-in local speech-to-text models downloadable on demand on the PC host.
+///
+/// Every model runs through the pinned transcribe.cpp runtime (GGUF weights).
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VoiceModelId {
-    WhisperSmallQ5,
-    WhisperLargeV3TurboQ5,
-    KotobaWhisperV2,
-    Phonon2En,
-    Phonon25Multi,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VoiceModelEngine {
-    WhisperCpp,
-    Phonon,
+    CohereTranscribe2,
+    CohereTranscribe2Nano,
+    WhisperLargeV3Turbo,
+    WhisperSmall,
+    ParakeetTdtV3,
+    Qwen3Asr06B,
 }
 
 impl VoiceModelId {
     pub const ALL: &'static [Self] = &[
-        Self::WhisperSmallQ5,
-        Self::WhisperLargeV3TurboQ5,
-        Self::KotobaWhisperV2,
-        Self::Phonon25Multi,
-        Self::Phonon2En,
+        Self::CohereTranscribe2,
+        Self::CohereTranscribe2Nano,
+        Self::WhisperLargeV3Turbo,
+        Self::WhisperSmall,
+        Self::ParakeetTdtV3,
+        Self::Qwen3Asr06B,
     ];
 
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::WhisperSmallQ5 => "Whisper Small (Q5_1)",
-            Self::WhisperLargeV3TurboQ5 => "Whisper Large-v3-Turbo (Q5_0)",
-            Self::KotobaWhisperV2 => "Kotoba-Whisper v2.0 (Japanese)",
-            Self::Phonon2En => "Phonon-2 (English)",
-            Self::Phonon25Multi => "Phonon-2.5 (Multilingual)",
+            Self::CohereTranscribe2 => "Cohere Transcribe 2 (Q5_K_M)",
+            Self::CohereTranscribe2Nano => "Cohere Transcribe 2 Nano (Q8_0)",
+            Self::WhisperLargeV3Turbo => "Whisper Large-v3-Turbo (Q5_K_M)",
+            Self::WhisperSmall => "Whisper Small (Q8_0)",
+            Self::ParakeetTdtV3 => "Parakeet TDT 0.6B v3 (Q8_0)",
+            Self::Qwen3Asr06B => "Qwen3-ASR 0.6B (Q8_0)",
         }
     }
 
     pub fn short_name(self) -> &'static str {
         match self {
-            Self::WhisperSmallQ5 => "Whisper Small",
-            Self::WhisperLargeV3TurboQ5 => "Whisper Turbo",
-            Self::KotobaWhisperV2 => "Kotoba-Whisper",
-            Self::Phonon2En => "Phonon-2 EN",
-            Self::Phonon25Multi => "Phonon-2.5",
+            Self::CohereTranscribe2 => "Cohere 2",
+            Self::CohereTranscribe2Nano => "Cohere 2 Nano",
+            Self::WhisperLargeV3Turbo => "Whisper Turbo",
+            Self::WhisperSmall => "Whisper Small",
+            Self::ParakeetTdtV3 => "Parakeet v3",
+            Self::Qwen3Asr06B => "Qwen3-ASR",
         }
     }
 
     pub fn size_label(self) -> &'static str {
         match self {
-            Self::WhisperSmallQ5 => "~190 MB",
-            Self::WhisperLargeV3TurboQ5 => "~547 MB",
-            Self::KotobaWhisperV2 => "~1.5 GB",
-            Self::Phonon2En => "~164 MB",
-            Self::Phonon25Multi => "~164 MB",
+            Self::CohereTranscribe2 => "~1.7 GB",
+            Self::CohereTranscribe2Nano => "~528 MB",
+            Self::WhisperLargeV3Turbo => "~620 MB",
+            Self::WhisperSmall => "~270 MB",
+            Self::ParakeetTdtV3 => "~740 MB",
+            Self::Qwen3Asr06B => "~850 MB",
         }
     }
 
     pub fn languages_label(self) -> &'static str {
         match self {
-            Self::WhisperSmallQ5 => "Multilingual (JP/EN)",
-            Self::WhisperLargeV3TurboQ5 => "Multilingual (JP/EN)",
-            Self::KotobaWhisperV2 => "Japanese",
-            Self::Phonon2En => "English",
-            Self::Phonon25Multi => "25 Languages (JP/EN)",
+            Self::CohereTranscribe2 | Self::CohereTranscribe2Nano => "14 languages (JP/EN)",
+            Self::WhisperLargeV3Turbo | Self::WhisperSmall => "Multilingual (JP/EN)",
+            Self::ParakeetTdtV3 => "25 European languages (no Japanese)",
+            Self::Qwen3Asr06B => "30 languages (JP/EN)",
         }
     }
 
-    pub fn engine(self) -> VoiceModelEngine {
+    /// Model family shown in the Dashboard.
+    pub fn family_label(self) -> &'static str {
         match self {
-            Self::WhisperSmallQ5 | Self::WhisperLargeV3TurboQ5 | Self::KotobaWhisperV2 => {
-                VoiceModelEngine::WhisperCpp
-            }
-            Self::Phonon2En | Self::Phonon25Multi => VoiceModelEngine::Phonon,
+            Self::CohereTranscribe2 | Self::CohereTranscribe2Nano => "Cohere Transcribe",
+            Self::WhisperLargeV3Turbo | Self::WhisperSmall => "Whisper",
+            Self::ParakeetTdtV3 => "Parakeet",
+            Self::Qwen3Asr06B => "Qwen3-ASR",
         }
     }
 
-    pub fn slug(self) -> &'static str {
+    /// Whether the model can transcribe the requested recognition language at all.
+    pub fn supports_language(self, lang: VoiceLanguage) -> bool {
         match self {
-            Self::WhisperSmallQ5 => "ggml-small-q5_1.bin",
-            Self::WhisperLargeV3TurboQ5 => "ggml-large-v3-turbo-q5_0.bin",
-            Self::KotobaWhisperV2 => "ggml-kotoba-whisper-v2.0.bin",
-            Self::Phonon2En => "phonon-2",
-            Self::Phonon25Multi => "phonon-2.5",
+            // Parakeet v3 covers European languages only.
+            Self::ParakeetTdtV3 => lang != VoiceLanguage::Japanese,
+            _ => true,
         }
     }
 }
@@ -428,11 +428,12 @@ pub enum VoiceLanguage {
 }
 
 impl VoiceLanguage {
-    pub fn whisper_code(self) -> &'static str {
+    /// Language hint passed to the recognizer, or `None` to let the model auto-detect.
+    pub fn code(self) -> Option<&'static str> {
         match self {
-            Self::Auto => "auto",
-            Self::Japanese => "ja",
-            Self::English => "en",
+            Self::Auto => None,
+            Self::Japanese => Some("ja"),
+            Self::English => Some("en"),
         }
     }
 }
