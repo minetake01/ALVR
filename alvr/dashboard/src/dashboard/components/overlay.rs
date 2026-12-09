@@ -1,8 +1,13 @@
 use alvr_common::{glam::UVec2, parking_lot::Mutex};
 use alvr_gui_common::theme;
-use alvr_overlay_protocol::{OverlayHostConfig, VoiceLanguage, VoiceModelEngine, VoiceModelId};
+use alvr_overlay_protocol::{
+    CUSTOM_PPD_RANGE, OverlayHostConfig, VoiceLanguage, VoiceModelEngine, VoiceModelId,
+};
 use alvr_overlay_server::{
-    display_mode::primary_supported_resolutions,
+    display_mode::{
+        HigherResolutionAvailability, higher_primary_resolution_availability,
+        open_nvidia_control_panel,
+    },
     host_config::{host_config_modified_time, load_host_config, save_host_config},
     voice::{
         MicRecorder, delete_model, download_model, is_model_installed, list_input_devices,
@@ -32,12 +37,20 @@ struct TestVoiceState {
     error: Option<String>,
 }
 
+const ATLAS_RESOLUTION_PRESETS: [(UVec2, &str); 3] = [
+    (UVec2::new(1920, 1080), "1080p (1920x1080)"),
+    (UVec2::new(2560, 1440), "1440p (2560x1440)"),
+    (UVec2::new(3840, 2160), "4K (3840x2160)"),
+];
+
 pub struct OverlayTab {
     config_dir: PathBuf,
     config: OverlayHostConfig,
     last_mtime: Option<SystemTime>,
     last_reload_check: Instant,
-    supported_primary_resolutions: Vec<UVec2>,
+    /// Whether the primary monitor can be raised (refreshed on demand via the Refresh button and
+    /// when the max atlas resolution changes).
+    resolution_availability: HigherResolutionAvailability,
     mic_devices: Vec<String>,
     download_job: Option<Arc<Mutex<DownloadJobState>>>,
     test_recorder: Option<MicRecorder>,
@@ -50,14 +63,15 @@ impl OverlayTab {
         let config_dir = crate::get_filesystem_layout().config_dir;
         let config = load_host_config(&config_dir);
         let last_mtime = host_config_modified_time(&config_dir);
-        let supported_primary_resolutions = primary_supported_resolutions();
+        let resolution_availability =
+            higher_primary_resolution_availability(&config_dir, config.max_atlas_resolution);
         let mic_devices = list_input_devices();
         Self {
             config_dir,
             config,
             last_mtime,
             last_reload_check: Instant::now(),
-            supported_primary_resolutions,
+            resolution_availability,
             mic_devices,
             download_job: None,
             test_recorder: None,
@@ -81,6 +95,27 @@ impl OverlayTab {
                 self.last_error = Some(format!("Failed to save overlay config: {e:#}"));
             }
         }
+    }
+
+    fn nvidia_control_panel_button(&mut self, ui: &mut Ui) {
+        if ui
+            .button("NVIDIA Control Panel")
+            .on_hover_text(
+                "Manage 3D settings → DSR - Factors: enable DL 1.78x (2560x1440) or 4.00x \
+                 (3840x2160), then click Refresh.",
+            )
+            .clicked()
+            && let Err(e) = open_nvidia_control_panel()
+        {
+            self.last_error = Some(format!("{e:#}"));
+        }
+    }
+
+    fn refresh_resolution_availability(&mut self) {
+        self.resolution_availability = higher_primary_resolution_availability(
+            &self.config_dir,
+            self.config.max_atlas_resolution,
+        );
     }
 
     fn poll_external_changes(&mut self) {
@@ -143,7 +178,11 @@ impl OverlayTab {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
+        let atlas_before = self.config.max_atlas_resolution;
         self.poll_external_changes();
+        if self.config.max_atlas_resolution != atlas_before {
+            self.refresh_resolution_availability();
+        }
 
         // Handle finished download completion
         if let Some(job_arc) = &self.download_job {
@@ -179,6 +218,7 @@ impl OverlayTab {
                     if ui.button("Reset Defaults").clicked() {
                         self.config = OverlayHostConfig::default();
                         changed = true;
+                        self.refresh_resolution_availability();
                     }
                 });
             });
@@ -209,18 +249,18 @@ impl OverlayTab {
 
                         ui.label("Max Atlas Resolution");
                         ui.horizontal(|ui| {
-                            for (res, label) in [
-                                (UVec2::new(1920, 1080), "1080p (1920x1080)"),
-                                (UVec2::new(2560, 1440), "1440p (2560x1440)"),
-                                (UVec2::new(3840, 2160), "4K (3840x2160)"),
-                            ] {
-                                changed |= ui
+                            for (res, label) in ATLAS_RESOLUTION_PRESETS {
+                                if ui
                                     .selectable_value(
                                         &mut self.config.max_atlas_resolution,
                                         res,
                                         label,
                                     )
-                                    .changed();
+                                    .changed()
+                                {
+                                    changed = true;
+                                    self.refresh_resolution_availability();
+                                }
                             }
                         });
                         ui.end_row();
@@ -250,63 +290,126 @@ impl OverlayTab {
                         }
                         ui.end_row();
 
-                        ui.label("Use Optimal Resolution");
-                        changed |= ui
-                            .checkbox(
-                                &mut self.config.use_optimal_resolution,
-                                "Temporarily switch primary monitor resolution while connected (restores on disconnect)",
-                            )
-                            .changed();
-                        ui.end_row();
-
-                        if self.config.use_optimal_resolution {
-                            ui.label("Optimal Resolution");
-                            ui.vertical(|ui| {
-                                ui.horizontal(|ui| {
-                                    for (res, label) in [
-                                        (UVec2::new(1920, 1080), "1920x1080 (Quest 2)"),
-                                        (UVec2::new(2560, 1440), "2560x1440 (Quest 3)"),
-                                    ] {
-                                        let supported = self.supported_primary_resolutions.is_empty()
-                                            || self.supported_primary_resolutions.contains(&res);
-                                        let selected = self.config.optimal_resolution == res;
-                                        let resp = ui.add_enabled(
-                                            supported,
-                                            egui::Button::selectable(selected, label),
-                                        );
-                                        if resp.clicked() && !selected {
-                                            self.config.optimal_resolution = res;
-                                            changed = true;
-                                        }
-                                        if !supported {
-                                            resp.on_disabled_hover_text(
-                                                "Not supported by current primary monitor (enable NVIDIA DSR or a virtual display to add this resolution).",
-                                            );
-                                        }
-                                    }
-                                    if ui.button("Refresh").clicked() {
-                                        self.supported_primary_resolutions =
-                                            primary_supported_resolutions();
-                                    }
-                                });
-                                if !self.supported_primary_resolutions.is_empty()
-                                    && !self
-                                        .supported_primary_resolutions
-                                        .contains(&self.config.optimal_resolution)
-                                {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{}x{} is not supported by the current primary monitor.",
-                                            self.config.optimal_resolution.x,
-                                            self.config.optimal_resolution.y
-                                        ))
-                                        .size(12.0)
-                                        .color(theme::KO_RED),
+                        ui.label("Resolution");
+                        ui.horizontal_wrapped(|ui| {
+                            let availability = self.resolution_availability;
+                            let available =
+                                availability == HigherResolutionAvailability::Available;
+                            // Shown unchecked while unavailable; the saved preference is kept so
+                            // it comes back once the cause is fixed.
+                            let mut shown_off = false;
+                            let value = if available {
+                                &mut self.config.auto_apply_optimized_resolution
+                            } else {
+                                &mut shown_off
+                            };
+                            let resp = ui.add_enabled(
+                                available,
+                                egui::Checkbox::new(value, "Use Optimized Resolution"),
+                            );
+                            changed |= resp.changed();
+                            match availability {
+                                HigherResolutionAvailability::Available => {
+                                    resp.on_hover_text(
+                                        "Applies the resolution chosen with the VR toolbar's \
+                                         optimize-resolution button when a headset connects, \
+                                         and restores the original on disconnect.",
                                     );
                                 }
-                            });
-                            ui.end_row();
-                        }
+                                HigherResolutionAvailability::BlockedByAtlasLimit(needed) => {
+                                    resp.on_disabled_hover_text(format!(
+                                        "Higher monitor resolutions exist (from {}x{}) but exceed \
+                                         the Max Atlas Resolution.",
+                                        needed.x, needed.y
+                                    ));
+                                    // Smallest preset that fits the monitor's next mode, if any.
+                                    match ATLAS_RESOLUTION_PRESETS
+                                        .iter()
+                                        .find(|(r, _)| r.x >= needed.x && r.y >= needed.y)
+                                    {
+                                        Some(&(preset, label)) => {
+                                            ui.label(
+                                                RichText::new("Max Atlas Resolution is too low.")
+                                                    .size(12.0)
+                                                    .color(theme::KO_RED),
+                                            );
+                                            if ui
+                                                .button(format!("Set Max Atlas to {label}"))
+                                                .clicked()
+                                            {
+                                                self.config.max_atlas_resolution = preset;
+                                                changed = true;
+                                                self.refresh_resolution_availability();
+                                            }
+                                        }
+                                        None => {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "The next monitor resolution ({}x{}) is above \
+                                                     the largest Max Atlas Resolution. Choose a \
+                                                     smaller DSR factor.",
+                                                    needed.x, needed.y
+                                                ))
+                                                .size(12.0)
+                                                .color(theme::KO_RED),
+                                            );
+                                            self.nvidia_control_panel_button(ui);
+                                        }
+                                    }
+                                }
+                                HigherResolutionAvailability::NoHigherMode => {
+                                    resp.on_disabled_hover_text(
+                                        "The primary monitor has no higher resolution to switch \
+                                         to. Enable DSR / DLDSR in the NVIDIA Control Panel \
+                                         (Manage 3D settings → DSR - Factors), then click \
+                                         Refresh.",
+                                    );
+                                    self.nvidia_control_panel_button(ui);
+                                }
+                            }
+                            if ui
+                                .button("Refresh")
+                                .on_hover_text("Re-check the primary monitor's resolutions.")
+                                .clicked()
+                            {
+                                self.refresh_resolution_availability();
+                            }
+                        });
+                        ui.end_row();
+                    });
+
+                ui.add_space(6.0);
+                egui::CollapsingHeader::new("Advanced: Headset Pixels Per Degree")
+                    .id_salt("overlay_custom_ppd")
+                    .default_open(self.config.custom_ppd.is_some())
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(
+                                "Used by the VR toolbar's \"optimize resolution\" button to decide \
+                                 how many desktop pixels a panel can show. By default it is \
+                                 estimated from the headset model (Quest 3: 25, Quest Pro: 22, \
+                                 Quest 2 / 3S: 20).",
+                            )
+                            .size(12.0)
+                            .color(theme::FG),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let mut custom = self.config.custom_ppd.is_some();
+                            if ui.checkbox(&mut custom, "Use custom PPD").changed() {
+                                self.config.custom_ppd = custom.then_some(25.0);
+                                changed = true;
+                            }
+                            if let Some(ppd) = &mut self.config.custom_ppd {
+                                changed |= ui
+                                    .add(
+                                        Slider::new(ppd, CUSTOM_PPD_RANGE)
+                                            .step_by(0.5)
+                                            .suffix(" px/°"),
+                                    )
+                                    .changed();
+                            }
+                        });
                     });
             });
 

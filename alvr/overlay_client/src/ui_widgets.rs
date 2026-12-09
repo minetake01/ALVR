@@ -265,6 +265,8 @@ impl PanelUiExtras {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolbarAction {
     OpenSourcePicker(OverlayId),
+    /// Raise the primary monitor resolution so the panel can show `min_width` desktop pixels.
+    OptimizeResolution { min_width: u32 },
     ToggleSettings(OverlayId),
     ClosePanel(OverlayId),
 }
@@ -461,18 +463,34 @@ pub fn build_toolbar_buttons(
     source_tag: &str,
     pinned: bool,
     settings_open: bool,
+    resolution_hint: Option<u32>,
 ) -> Vec<UiButton<ToolbarAction>> {
-    vec![
-        UiButton {
-            rect_uv: [0.02, 0.14, 0.72, 0.86],
-            extra_rect_uv: None,
-            label: source_title.to_owned(),
-            value_text: Some(if pinned { format!("Pinned  •  {source_tag}") } else { source_tag.to_owned() }),
-            icon: Some(IconKind::ChevronDown),
-            style: ButtonStyle::Subtle,
-            slider_value: None,
-            action: ToolbarAction::OpenSourcePicker(panel.id),
-        },
+    // The optional "optimize resolution" button (shown only when the panel is visibly
+    // under-resolved) takes space from the source selector.
+    let source_right = if resolution_hint.is_some() { 0.605 } else { 0.72 };
+    let mut buttons = vec![UiButton {
+        rect_uv: [0.02, 0.14, source_right, 0.86],
+        extra_rect_uv: None,
+        label: source_title.to_owned(),
+        value_text: Some(if pinned {
+            format!("Pinned  •  {source_tag}")
+        } else {
+            source_tag.to_owned()
+        }),
+        icon: Some(IconKind::ChevronDown),
+        style: ButtonStyle::Subtle,
+        slider_value: None,
+        action: ToolbarAction::OpenSourcePicker(panel.id),
+    }];
+    if let Some(min_width) = resolution_hint {
+        buttons.push(UiButton::icon_btn(
+            [0.625, 0.14, 0.725, 0.86],
+            IconKind::Resolution,
+            ButtonStyle::WarmActive,
+            ToolbarAction::OptimizeResolution { min_width },
+        ));
+    }
+    buttons.extend([
         UiButton::icon_btn(
             [0.74, 0.14, 0.855, 0.86],
             IconKind::Gear,
@@ -489,7 +507,8 @@ pub fn build_toolbar_buttons(
             ButtonStyle::Danger,
             ToolbarAction::ClosePanel(panel.id),
         ),
-    ]
+    ]);
+    buttons
 }
 
 pub fn render_toolbar(
@@ -3280,12 +3299,28 @@ mod tests {
             interactive: true,
         };
 
-        let rail = build_toolbar_buttons(&panel, "Display 1", "Primary", false, false);
+        let rail = build_toolbar_buttons(&panel, "Display 1", "Primary", false, false, None);
         assert_eq!(rail.len(), 3);
         for (i, b) in rail.iter().enumerate() {
             let center = Vec2::new((b.rect_uv[0] + b.rect_uv[2]) * 0.5, (b.rect_uv[1] + b.rect_uv[3]) * 0.5);
             assert_eq!(hit_test_buttons(&rail, center).map(|(idx, _)| idx), Some(i));
         }
+        // The optimize-resolution button only appears with a hint and never overlaps others.
+        let rail_hint =
+            build_toolbar_buttons(&panel, "Display 1", "Primary", false, false, Some(2400));
+        assert_eq!(rail_hint.len(), 4);
+        assert_eq!(
+            rail_hint[1].action,
+            ToolbarAction::OptimizeResolution { min_width: 2400 }
+        );
+        for (i, b) in rail_hint.iter().enumerate() {
+            let center = Vec2::new((b.rect_uv[0] + b.rect_uv[2]) * 0.5, (b.rect_uv[1] + b.rect_uv[3]) * 0.5);
+            assert_eq!(hit_test_buttons(&rail_hint, center).map(|(idx, _)| idx), Some(i));
+        }
+        assert_eq!(
+            render_toolbar(&rail_hint, [Some(1), None]).len(),
+            (TOOLBAR_TEX_W * TOOLBAR_TEX_H * 4) as usize
+        );
 
         let inspector = build_settings_buttons(&panel, PanelUiExtras::new());
         for (i, b) in inspector.iter().enumerate() {

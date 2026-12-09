@@ -77,6 +77,8 @@ UI モーション原則（[aiforui.dev/skills](https://aiforui.dev/skills)）�
 
 <p align="center">
   <img src="images/ui-control-rail.png" width="440" alt="Optical Slate Panel Control Rail"/><br/><br/>
+  <img src="images/ui-control-rail-optimize.png" width="440" alt="Panel Control Rail with the optimize-resolution button (shown only when the primary monitor is under-resolved for the panel)"/><br/>
+  <sub>解像度不足時のみ表示される「最適化」ボタン（アンバー）</sub><br/><br/>
   <img src="images/ui-panel-inspector.png" width="500" alt="Optical Slate Panel Inspector"/>
 </p>
 

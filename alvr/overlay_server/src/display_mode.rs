@@ -59,6 +59,96 @@ pub fn primary_supported_resolutions() -> Vec<UVec2> {
     unique
 }
 
+/// Whether "optimize resolution" has anywhere to switch the primary monitor to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HigherResolutionAvailability {
+    /// A larger same-aspect mode exists within the atlas limit.
+    Available,
+    /// Larger modes exist, but all exceed the max atlas resolution; the smallest such mode is
+    /// reported so the user can raise the atlas limit to at least this.
+    BlockedByAtlasLimit(UVec2),
+    /// The monitor offers nothing larger (DSR / DLDSR needed).
+    NoHigherMode,
+}
+
+/// Classifies [`HigherResolutionAvailability`] from a mode list (pure, for testing).
+pub fn classify_higher_resolution(
+    supported: &[UVec2],
+    baseline: UVec2,
+    max_resolution: UVec2,
+) -> HigherResolutionAvailability {
+    if pick_raised_resolution(supported, baseline, u32::MAX, max_resolution).is_some() {
+        return HigherResolutionAvailability::Available;
+    }
+    match pick_raised_resolution(supported, baseline, 0, UVec2::MAX) {
+        Some(smallest) => HigherResolutionAvailability::BlockedByAtlasLimit(smallest),
+        None => HigherResolutionAvailability::NoHigherMode,
+    }
+}
+
+/// Checks the live primary monitor. While ALVR has temporarily raised the resolution, the saved
+/// original in `config_dir` is used as the baseline.
+pub fn higher_primary_resolution_availability(
+    config_dir: &Path,
+    max_resolution: UVec2,
+) -> HigherResolutionAvailability {
+    let baseline = match read_backup(config_dir) {
+        Some(orig) => UVec2::new(orig.width, orig.height),
+        None => match platform::query_primary_mode() {
+            Ok(cur) => UVec2::new(cur.width, cur.height),
+            Err(_) => return HigherResolutionAvailability::NoHigherMode,
+        },
+    };
+    classify_higher_resolution(&primary_supported_resolutions(), baseline, max_resolution)
+}
+
+/// Opens the NVIDIA Control Panel so users can enable DSR / DLDSR resolutions for "Use optimal
+/// resolution". Prefers the legacy installer build, then the Microsoft Store (DCH) app; if neither
+/// is installed, opens its Microsoft Store page and returns an error.
+pub fn open_nvidia_control_panel() -> Result<()> {
+    platform::open_nvidia_control_panel()
+}
+
+/// Chooses the resolution to switch the primary monitor to for "Optimize resolution":
+/// the smallest supported mode with the current aspect ratio whose width is at least `min_width`,
+/// capped by `max_resolution` (the overlay atlas limit) and the monitor's largest mode.
+/// Returns `None` when no larger resolution is available (never lowers the resolution).
+pub fn pick_raised_resolution(
+    supported: &[UVec2],
+    current: UVec2,
+    min_width: u32,
+    max_resolution: UVec2,
+) -> Option<UVec2> {
+    if current.x == 0 || current.y == 0 {
+        return None;
+    }
+    let same_aspect = |r: &UVec2| {
+        // Cross-multiplied with a 1% tolerance (e.g. 1366x768 vs 16:9).
+        let lhs = r.x as u64 * current.y as u64;
+        let rhs = r.y as u64 * current.x as u64;
+        lhs.abs_diff(rhs) * 100 <= rhs
+    };
+    let mut candidates: Vec<UVec2> = supported
+        .iter()
+        .copied()
+        .filter(|r| same_aspect(r))
+        .filter(|r| r.x > current.x && r.y > current.y)
+        .filter(|r| r.x <= max_resolution.x && r.y <= max_resolution.y)
+        .collect();
+    candidates.sort_by_key(|r| (r.x, r.y));
+    candidates
+        .iter()
+        .copied()
+        .find(|r| r.x >= min_width)
+        .or_else(|| candidates.last().copied())
+}
+
+/// Whether a remembered optimized resolution should be applied on connect: only if it is larger
+/// than the current one and still offered by the monitor.
+pub fn should_apply_saved(saved: UVec2, current: UVec2, supported: &[UVec2]) -> bool {
+    saved.x > current.x && saved.y > current.y && supported.contains(&saved)
+}
+
 /// Picks the best supported display mode matching `target` resolution, preferring the refresh rate
 /// closest to `preferred_hz` (ties broken by higher refresh rate).
 pub fn pick_best_mode(
@@ -186,6 +276,45 @@ impl DisplayModeController {
         Ok(true)
     }
 
+    /// Raises the primary monitor resolution for a VR panel that needs `min_width` desktop pixels.
+    /// Returns the resolution that is now active if it changed, `Ok(None)` if nothing larger fits.
+    pub fn raise_to_width(
+        &mut self,
+        min_width: u32,
+        max_resolution: UVec2,
+    ) -> Result<Option<UVec2>> {
+        let current = platform::query_primary_mode()?;
+        let current_res = UVec2::new(current.width, current.height);
+        let Some(target) = pick_raised_resolution(
+            &primary_supported_resolutions(),
+            current_res,
+            min_width,
+            max_resolution,
+        ) else {
+            return Ok(None);
+        };
+        if self.apply_optimal(target)? {
+            Ok(Some(target))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Re-applies a previously optimized resolution when a headset connects. Never lowers the
+    /// current resolution and skips modes the monitor no longer offers (e.g. DSR turned off).
+    /// Returns `Ok(true)` if the display mode changed.
+    pub fn apply_saved_optimized(&mut self, saved: UVec2) -> Result<bool> {
+        let current = platform::query_primary_mode()?;
+        if !should_apply_saved(
+            saved,
+            UVec2::new(current.width, current.height),
+            &primary_supported_resolutions(),
+        ) {
+            return Ok(false);
+        }
+        self.apply_optimal(saved)
+    }
+
     /// Restores the original display mode if it was changed. Returns `Ok(true)` if restored.
     pub fn restore(&mut self) -> Result<bool> {
         self.applied_target = None;
@@ -306,6 +435,47 @@ mod platform {
         Ok(modes)
     }
 
+    pub fn open_nvidia_control_panel() -> Result<()> {
+        use alvr_common::anyhow::Context;
+        use std::{os::windows::process::CommandExt, path::PathBuf, process::Command};
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const STORE_APP_ID: &str = r"shell:AppsFolder\NVIDIACorp.NVIDIAControlPanel_56jybvy8sckqj!NVIDIACorp.NVIDIAControlPanel";
+        const STORE_PAGE: &str = "ms-windows-store://pdp/?ProductId=9NF8H0H7WMLT";
+
+        let legacy = std::env::var_os("ProgramFiles")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
+            .join(r"NVIDIA Corporation\Control Panel Client\nvcplui.exe");
+        if legacy.is_file() {
+            Command::new(&legacy)
+                .spawn()
+                .context("Failed to launch NVIDIA Control Panel")?;
+            return Ok(());
+        }
+
+        // DCH drivers ship the panel as a Microsoft Store app.
+        let store_installed = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "if (Get-AppxPackage NVIDIACorp.NVIDIAControlPanel) { exit 0 } else { exit 1 }",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .is_ok_and(|s| s.success());
+        if store_installed {
+            Command::new("explorer.exe")
+                .arg(STORE_APP_ID)
+                .spawn()
+                .context("Failed to launch NVIDIA Control Panel")?;
+            return Ok(());
+        }
+
+        let _ = Command::new("explorer.exe").arg(STORE_PAGE).spawn();
+        bail!("NVIDIA Control Panel is not installed; opened its Microsoft Store page.")
+    }
+
     pub fn apply_mode(mode: &SavedDisplayMode) -> Result<()> {
         let wide = to_wide_null(&mode.device_name);
         let mut dm = DEVMODEW {
@@ -353,6 +523,10 @@ mod platform {
         Ok(Vec::new())
     }
 
+    pub fn open_nvidia_control_panel() -> Result<()> {
+        bail!("NVIDIA Control Panel is available on Windows only")
+    }
+
     pub fn apply_mode(_mode: &SavedDisplayMode) -> Result<()> {
         bail!("Use optimal resolution is currently supported on Windows only")
     }
@@ -382,6 +556,93 @@ mod tests {
             pick_best_mode(&modes, UVec2::new(3840, 2160), 60, 32),
             None
         );
+    }
+
+    #[test]
+    fn raised_resolution_respects_aspect_caps_and_never_lowers() {
+        let supported = [
+            UVec2::new(1280, 720),
+            UVec2::new(1280, 1024),
+            UVec2::new(1920, 1080),
+            UVec2::new(2560, 1440),
+            UVec2::new(2880, 1620),
+            UVec2::new(3840, 2160),
+        ];
+        let cur = UVec2::new(1920, 1080);
+        let atlas = UVec2::new(3840, 2160);
+        // Smallest mode satisfying the request.
+        assert_eq!(
+            pick_raised_resolution(&supported, cur, 2300, atlas),
+            Some(UVec2::new(2560, 1440))
+        );
+        // Request above every mode -> largest allowed.
+        assert_eq!(
+            pick_raised_resolution(&supported, cur, 9000, atlas),
+            Some(UVec2::new(3840, 2160))
+        );
+        // Atlas cap wins over the monitor's largest mode.
+        assert_eq!(
+            pick_raised_resolution(&supported, cur, 9000, UVec2::new(2560, 1440)),
+            Some(UVec2::new(2560, 1440))
+        );
+        // Already large enough / nothing bigger -> no change (never lowers).
+        assert_eq!(
+            pick_raised_resolution(&supported, UVec2::new(3840, 2160), 9000, atlas),
+            None
+        );
+        // Different aspect ratio modes are ignored.
+        assert_eq!(
+            pick_raised_resolution(&supported, UVec2::new(1280, 1024), 2000, atlas),
+            None
+        );
+    }
+
+    #[test]
+    #[ignore = "diagnostic: reads the live primary monitor modes"]
+    fn print_live_higher_resolution_availability() {
+        let dir = std::env::temp_dir().join("alvr_display_mode_live_probe");
+        eprintln!("primary modes = {:?}", primary_supported_resolutions());
+        eprintln!("current = {:?}", platform::query_primary_mode().ok());
+        eprintln!(
+            "availability(4K cap) = {:?}",
+            higher_primary_resolution_availability(&dir, UVec2::new(3840, 2160))
+        );
+    }
+
+    #[test]
+    fn higher_resolution_classification_distinguishes_atlas_limit() {
+        let modes = [
+            UVec2::new(1920, 1080),
+            UVec2::new(2560, 1440),
+            UVec2::new(3840, 2160),
+        ];
+        let cur = UVec2::new(1920, 1080);
+        assert_eq!(
+            classify_higher_resolution(&modes, cur, UVec2::new(3840, 2160)),
+            HigherResolutionAvailability::Available
+        );
+        // Atlas capped at 1080p: larger modes exist but are blocked; suggest the smallest.
+        assert_eq!(
+            classify_higher_resolution(&modes, cur, UVec2::new(1920, 1080)),
+            HigherResolutionAvailability::BlockedByAtlasLimit(UVec2::new(2560, 1440))
+        );
+        // Monitor offers nothing larger.
+        assert_eq!(
+            classify_higher_resolution(&modes[..1], cur, UVec2::new(3840, 2160)),
+            HigherResolutionAvailability::NoHigherMode
+        );
+    }
+
+    #[test]
+    fn saved_optimized_resolution_applies_only_when_larger_and_supported() {
+        let supported = [UVec2::new(1920, 1080), UVec2::new(2560, 1440)];
+        let cur = UVec2::new(1920, 1080);
+        assert!(should_apply_saved(UVec2::new(2560, 1440), cur, &supported));
+        // Never lowers.
+        assert!(!should_apply_saved(cur, UVec2::new(2560, 1440), &supported));
+        assert!(!should_apply_saved(cur, cur, &supported));
+        // Mode no longer offered (e.g. DSR disabled since).
+        assert!(!should_apply_saved(UVec2::new(3840, 2160), cur, &supported));
     }
 
     #[test]

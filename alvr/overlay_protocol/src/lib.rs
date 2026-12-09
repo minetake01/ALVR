@@ -464,11 +464,15 @@ pub struct OverlayHostConfig {
     pub max_atlas_resolution: UVec2,
     /// Pre-encode Contrast Adaptive Sharpening (CAS) strength (`0.0..=1.0`).
     pub pre_encode_sharpening: f32,
-    /// When enabled, temporarily switches the primary Windows monitor to `optimal_resolution`
-    /// while connected and restores the original resolution on disconnect.
-    pub use_optimal_resolution: bool,
-    /// Target Windows primary monitor resolution used when `use_optimal_resolution` is enabled.
-    pub optimal_resolution: UVec2,
+    /// When enabled, re-applies `optimized_resolution` to the primary Windows monitor when a
+    /// headset connects (never lowering it). The original resolution is restored on disconnect.
+    pub auto_apply_optimized_resolution: bool,
+    /// Primary monitor resolution chosen by the last VR toolbar "optimize resolution" press.
+    /// `None` until the button has been used (or after "Forget" in the Dashboard).
+    pub optimized_resolution: Option<UVec2>,
+    /// Overrides the headset's estimated pixels-per-degree used by the VR toolbar's
+    /// "optimize resolution" suggestion. `None` uses the built-in per-device estimate.
+    pub custom_ppd: Option<f32>,
     /// Forwards Windows toast notifications into VR.
     pub notifications_enabled: bool,
     /// Opt-in voice dictation switch. Defaults to `false`; nothing is ever downloaded until enabled
@@ -492,8 +496,9 @@ impl OverlayHostConfig {
             bitrate_mbps: 40,
             max_atlas_resolution: UVec2::new(3840, 2160),
             pre_encode_sharpening: 0.50,
-            use_optimal_resolution: false,
-            optimal_resolution: UVec2::new(1920, 1080),
+            auto_apply_optimized_resolution: true,
+            optimized_resolution: None,
+            custom_ppd: None,
             notifications_enabled: true,
             voice_enabled: false,
             voice_model: None,
@@ -546,11 +551,57 @@ pub enum OverlayClientPacket {
     VoiceToggle,
     /// Sets the target update interval (milliseconds) for server-pushed `StreamMetrics` snapshots.
     SetMetricsIntervalMs(u32),
+    /// Asks the host to raise the primary monitor resolution so its width is at least
+    /// `min_width` (never lowered, capped by the monitor's modes and `max_resolution`). The
+    /// original resolution is restored on disconnect.
+    RaisePrimaryResolution {
+        min_width: u32,
+        max_resolution: UVec2,
+    },
+}
+
+/// Estimated angular resolution (pixels per degree) of a headset, used to derive the desktop
+/// resolution a panel can actually resolve.
+pub fn headset_pixels_per_degree(platform_name: &str) -> f32 {
+    // Quest 3: 2064 px / 110° hFOV per eye ≈ 25 PPD (Meta "Compare devices"). Others are
+    // estimates from panel resolution and FOV, since clients cannot query PPD at runtime.
+    match platform_name {
+        "Quest 3" => 25.0,
+        "Quest Pro" => 22.0,
+        "Quest 2" | "Quest 3S" => 20.0,
+        "Quest 1" => 15.0,
+        _ => 20.0,
+    }
+}
+
+/// Valid range for a user-provided PPD override.
+pub const CUSTOM_PPD_RANGE: std::ops::RangeInclusive<f32> = 8.0..=60.0;
+
+/// Multiplier above the bare PPD estimate so encoding/resampling losses don't blur text.
+pub const OPTIMAL_RESOLUTION_HEADROOM: f32 = 1.25;
+
+/// Desktop width (pixels) needed for a flat panel of `width_m` meters seen at `distance_m` to use
+/// the headset's full angular resolution.
+pub fn optimal_desktop_width(ppd: f32, width_m: f32, distance_m: f32) -> u32 {
+    let distance = distance_m.max(0.1);
+    let fov_deg = 2.0 * (width_m.max(0.0) * 0.5 / distance).atan().to_degrees();
+    (ppd * fov_deg * OPTIMAL_RESOLUTION_HEADROOM).round() as u32
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optimal_width_for_default_panel() {
+        // Default ALVR panel: 1.35 m wide at 1.35 m (≈53°).
+        let q3 = optimal_desktop_width(headset_pixels_per_degree("Quest 3"), 1.35, 1.35);
+        let q2 = optimal_desktop_width(headset_pixels_per_degree("Quest 2"), 1.35, 1.35);
+        assert!((1600..1700).contains(&q3), "{q3}");
+        assert!((1290..1350).contains(&q2), "{q2}");
+        // Bigger panel at the same distance needs more pixels.
+        assert!(optimal_desktop_width(25.0, 2.0, 1.35) > q3);
+    }
 
     #[test]
     fn server_packet_roundtrip() {

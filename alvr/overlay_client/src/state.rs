@@ -37,7 +37,7 @@ use alvr_overlay_protocol::{
     AtlasLayout, AtlasRect, CaptureSourceId, CaptureSourceInfo, DEFAULT_WRIST_OFFSET,
     HostNotification, HostSystemStatus, MouseButton, OverlayAnchor, OverlayClientPacket, OverlayId,
     OverlayKeyEvent, OverlayPanelConfig, OverlayPointerEvent, OverlayServerPacket, OverlayShape,
-    StreamMetricsSnapshot,
+    StreamMetricsSnapshot, optimal_desktop_width,
 };
 use alvr_packets::ButtonEntry;
 use std::{
@@ -499,6 +499,13 @@ pub struct OverlayManager {
     last_error: Option<String>,
     layout_feedback: Option<(Instant, LayoutSlotFeedback)>,
     global_slider_dirty: bool,
+    /// Estimated headset angular resolution, for the toolbar "optimize resolution" suggestion.
+    headset_ppd: f32,
+    /// Primary monitor width requested by the last "optimize resolution" press; suppresses the
+    /// suggestion until the host reports a new resolution (or nothing larger was available).
+    resolution_request_pending: Option<u32>,
+    /// Latest per-frame suggestion for the focused panel (desktop width it needs).
+    toolbar_resolution_hint: Option<u32>,
 }
 
 impl OverlayManager {
@@ -638,7 +645,75 @@ impl OverlayManager {
             last_error: None,
             layout_feedback: None,
             global_slider_dirty: false,
+            headset_ppd: 20.0,
+            resolution_request_pending: None,
+            toolbar_resolution_hint: None,
         }
+    }
+
+    /// Sets the built-in per-device PPD estimate (overridden by `OverlayHostConfig::custom_ppd`).
+    pub fn set_headset_ppd(&mut self, ppd: f32) {
+        if ppd.is_finite() && ppd > 0.0 {
+            self.headset_ppd = ppd;
+        }
+    }
+
+    fn effective_ppd(&self) -> f32 {
+        self.host_config
+            .custom_ppd
+            .filter(|p| alvr_overlay_protocol::CUSTOM_PPD_RANGE.contains(p))
+            .unwrap_or(self.headset_ppd)
+    }
+
+    /// Desktop width the panel would need, or `None` if the panel does not show the primary
+    /// monitor or its current resolution is already adequate (within 10%), or the primary can't
+    /// grow further within the atlas limit.
+    fn resolution_suggestion(
+        &self,
+        panel: &OverlayPanelConfig,
+        head_pose: Pose,
+        threshold: f32,
+    ) -> Option<u32> {
+        if self.resolution_request_pending.is_some() {
+            return None;
+        }
+        let source = self
+            .available_sources
+            .iter()
+            .find(|s| s.id == panel.source_id)?;
+        if !source.is_primary || !matches!(source.id, CaptureSourceId::Monitor { .. }) {
+            return None;
+        }
+        let current = source.resolution;
+        if current.x == 0 || current.x >= self.max_atlas_resolution.x {
+            return None;
+        }
+        let panel_pose = resolve_panel_world_pose(
+            panel.anchor,
+            panel.local_pose,
+            head_pose,
+            None,
+            None,
+        )
+        .unwrap_or(panel.local_pose);
+        let distance = panel_pose.position.distance(head_pose.position);
+        let needed = optimal_desktop_width(self.effective_ppd(), panel.width_meters, distance);
+        (needed as f32 > current.x as f32 * threshold).then_some(needed)
+    }
+
+    /// Recomputes the toolbar suggestion for the focused panel with hysteresis so small head
+    /// movements don't flicker the button: it appears at a 10% shortfall and only disappears
+    /// once the shortfall drops below 5%.
+    fn update_toolbar_resolution_hint(&mut self, head_pose: Pose) {
+        let threshold = if self.toolbar_resolution_hint.is_some() {
+            1.05
+        } else {
+            1.10
+        };
+        let id = self.focused_panel.or_else(|| self.panels.first().map(|p| p.id));
+        self.toolbar_resolution_hint = id
+            .and_then(|id| self.panels.iter().find(|p| p.id == id))
+            .and_then(|panel| self.resolution_suggestion(panel, head_pose, threshold));
     }
 
     pub fn is_visible(&self) -> bool {
@@ -955,6 +1030,8 @@ impl OverlayManager {
     pub fn handle_server_packet(&mut self, packet: OverlayServerPacket, head_pose: Pose) {
         match packet {
             OverlayServerPacket::AvailableSources(sources) => {
+                // The host answers a resolution request with fresh sources (changed or not).
+                self.resolution_request_pending = None;
                 self.available_sources = sources;
                 if self.visible && self.panels.is_empty() {
                     self.add_primary_panel(head_pose);
@@ -1008,6 +1085,7 @@ impl OverlayManager {
                 }
             }
             OverlayServerPacket::Error(msg) => {
+                self.resolution_request_pending = None;
                 self.last_error = Some(msg);
             }
             OverlayServerPacket::DecoderConfig(_) => {}
@@ -2277,6 +2355,7 @@ impl OverlayManager {
                     &tag,
                     extras.pinned,
                     self.settings_panel == Some(panel_id),
+                    self.toolbar_resolution_hint,
                 );
                 let (idx, action) = hit_test_buttons(&buttons, uv)?;
                 if clicked {
@@ -2532,6 +2611,7 @@ impl OverlayManager {
                     &tag,
                     self.extras_for(panel.id).pinned,
                     self.settings_panel == Some(panel.id),
+                    self.toolbar_resolution_hint,
                 ))
             }
             UiSurfaceKind::PanelSettings => self
@@ -2598,6 +2678,16 @@ impl OverlayManager {
                         .push(OverlayClientPacket::RequestSources);
                     UiFeedbackCue::ToggleOn
                 }
+            }
+            ToolbarAction::OptimizeResolution { min_width } => {
+                self.resolution_request_pending = Some(min_width);
+                self.toolbar_resolution_hint = None;
+                self.pending_packets
+                    .push(OverlayClientPacket::RaisePrimaryResolution {
+                        min_width,
+                        max_resolution: self.max_atlas_resolution,
+                    });
+                UiFeedbackCue::ToggleOn
             }
             ToolbarAction::ToggleSettings(id) => {
                 if self.settings_panel == Some(id) {
@@ -3413,6 +3503,7 @@ impl OverlayManager {
         };
 
         // 1. Panel Control Rail
+        self.update_toolbar_resolution_hint(head_pose);
         let rail_info = self.toolbar_pose_for_focused(head_pose, left_wrist, right_wrist);
         if let Some(tb) = rail_info {
             self.last_ui_poses.insert(UiSurfaceKind::Toolbar, tb.pose);
@@ -3437,18 +3528,26 @@ impl OverlayManager {
                 let extras = self.extras_for(panel_id);
                 let settings_open = self.settings_panel == Some(panel_id);
                 let hovered = hover_for(UiSurfaceKind::Toolbar);
+                let hint = self.toolbar_resolution_hint;
                 let sig = hash_values(&[
                     panel.id.0 as u64,
                     hash_str(&title),
                     hash_str(&tag),
                     extras.pinned as u64,
                     settings_open as u64,
+                    hint.is_some() as u64,
                     hover_sig(hovered),
                 ]);
                 if sig != self.last_toolbar_sig {
                     self.last_toolbar_sig = sig;
-                    let buttons =
-                        build_toolbar_buttons(panel, &title, &tag, extras.pinned, settings_open);
+                    let buttons = build_toolbar_buttons(
+                        panel,
+                        &title,
+                        &tag,
+                        extras.pinned,
+                        settings_open,
+                        hint,
+                    );
                     Some(render_toolbar(&buttons, hovered))
                 } else {
                     None
@@ -4028,6 +4127,111 @@ mod tests {
     use super::*;
     use crate::ui_widgets::KeyboardLayout;
     use alvr_overlay_protocol::{AtlasTileLayout, CaptureSourceId};
+
+    fn primary_sources(width: u32, height: u32) -> OverlayServerPacket {
+        OverlayServerPacket::AvailableSources(vec![CaptureSourceInfo {
+            id: CaptureSourceId::Monitor {
+                index: 0,
+                device_name: r"\\.\DISPLAY1".into(),
+            },
+            title: "Display 1".into(),
+            resolution: UVec2::new(width, height),
+            is_primary: true,
+        }])
+    }
+
+    #[test]
+    fn resolution_hint_appears_only_when_under_resolved_and_requests_raise() {
+        let head = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(0.0, 1.6, 0.0),
+        };
+        let mut mgr = OverlayManager::new(true, UVec2::new(3840, 2160), 60, None);
+        mgr.set_headset_ppd(25.0); // Quest 3
+        mgr.handle_server_packet(primary_sources(1920, 1080), head);
+        assert!(mgr.add_primary_panel(head));
+
+        // Default panel (1.35 m at 1.35 m) needs ~1660 px -> 1080p is adequate, no button.
+        mgr.update_toolbar_resolution_hint(head);
+        assert_eq!(mgr.toolbar_resolution_hint, None);
+
+        // A 2.5 m wide panel at the same distance is clearly under-resolved.
+        mgr.panels[0].width_meters = 2.5;
+        mgr.update_toolbar_resolution_hint(head);
+        let hint = mgr.toolbar_resolution_hint.expect("hint expected");
+        assert!(hint > 1920 * 11 / 10, "{hint}");
+
+        // Pressing it requests a raise capped at the atlas limit and hides the button.
+        mgr.pending_packets.clear();
+        mgr.execute_toolbar_action(ToolbarAction::OptimizeResolution { min_width: hint }, head);
+        assert!(mgr.pending_packets.contains(&OverlayClientPacket::RaisePrimaryResolution {
+            min_width: hint,
+            max_resolution: UVec2::new(3840, 2160),
+        }));
+        mgr.update_toolbar_resolution_hint(head);
+        assert_eq!(mgr.toolbar_resolution_hint, None);
+
+        // Host reports the new resolution -> adequate now, button stays hidden.
+        mgr.handle_server_packet(primary_sources(3840, 2160), head);
+        mgr.update_toolbar_resolution_hint(head);
+        assert_eq!(mgr.toolbar_resolution_hint, None);
+
+        // Already at the atlas limit -> never suggested, even for huge panels.
+        mgr.panels[0].width_meters = 4.0;
+        mgr.update_toolbar_resolution_hint(head);
+        assert_eq!(mgr.toolbar_resolution_hint, None);
+    }
+
+    #[test]
+    fn custom_ppd_from_host_config_overrides_estimate() {
+        let head = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(0.0, 1.6, 0.0),
+        };
+        let mut mgr = OverlayManager::new(true, UVec2::new(3840, 2160), 60, None);
+        mgr.set_headset_ppd(20.0);
+        mgr.handle_server_packet(primary_sources(1920, 1080), head);
+        assert!(mgr.add_primary_panel(head));
+        // Default panel at 20 PPD needs ~1330 px: no hint.
+        mgr.update_toolbar_resolution_hint(head);
+        assert_eq!(mgr.toolbar_resolution_hint, None);
+
+        // A sharper custom PPD (e.g. a future headset) makes 1080p insufficient.
+        let mut cfg = mgr.host_config.clone();
+        cfg.custom_ppd = Some(40.0);
+        mgr.handle_server_packet(OverlayServerPacket::HostConfig(cfg.clone()), head);
+        mgr.update_toolbar_resolution_hint(head);
+        assert!(mgr.toolbar_resolution_hint.is_some());
+
+        // Out-of-range values are ignored (falls back to the estimate).
+        cfg.custom_ppd = Some(500.0);
+        mgr.handle_server_packet(OverlayServerPacket::HostConfig(cfg), head);
+        mgr.update_toolbar_resolution_hint(head);
+        assert_eq!(mgr.toolbar_resolution_hint, None);
+    }
+
+    #[test]
+    fn resolution_hint_ignores_non_primary_sources() {
+        let head = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(0.0, 1.6, 0.0),
+        };
+        let mut mgr = OverlayManager::new(true, UVec2::new(3840, 2160), 60, None);
+        mgr.set_headset_ppd(25.0);
+        mgr.handle_server_packet(
+            OverlayServerPacket::AvailableSources(vec![CaptureSourceInfo {
+                id: CaptureSourceId::Window { hwnd: 0x1234 },
+                title: "Notepad".into(),
+                resolution: UVec2::new(800, 600),
+                is_primary: true,
+            }]),
+            head,
+        );
+        assert!(mgr.add_primary_panel(head));
+        mgr.panels[0].width_meters = 4.0;
+        mgr.update_toolbar_resolution_hint(head);
+        assert_eq!(mgr.toolbar_resolution_hint, None);
+    }
 
     #[test]
     fn toggle_right_click_mod_and_grip_trigger_scale_work() {

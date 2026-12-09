@@ -298,12 +298,12 @@ impl OpenXrOverlayPipeline {
         );
 
         let storage_dir = Some(alvr_client_core::config_dir());
-        let manager = Arc::new(Mutex::new(OverlayManager::new(
-            supports_cylinder,
-            max_atlas_res,
-            max_fps,
-            storage_dir,
-        )));
+        let mut overlay_manager =
+            OverlayManager::new(supports_cylinder, max_atlas_res, max_fps, storage_dir);
+        overlay_manager.set_headset_ppd(alvr_overlay_protocol::headset_pixels_per_degree(
+            &platform.to_string(),
+        ));
+        let manager = Arc::new(Mutex::new(overlay_manager));
 
         Self {
             xr_session,
