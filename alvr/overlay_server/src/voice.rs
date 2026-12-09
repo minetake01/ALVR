@@ -31,8 +31,45 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-const WHISPER_WIN_X64_ZIP_URL: &str =
-    "https://github.com/ggml-org/whisper.cpp/releases/latest/download/whisper-bin-x64.zip";
+const WHISPER_WIN_X64_ZIP_NAME: &str = "whisper-bin-x64.zip";
+// The `releases/latest` entry of whisper.cpp is a source-only tag (`v1.x.y`) without binary assets,
+// so `releases/latest/download/...` returns 404. Prebuilt binaries are attached to `bNNNN` tags.
+// Used only if the GitHub API lookup fails.
+const WHISPER_WIN_X64_ZIP_FALLBACK_URL: &str =
+    "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip";
+const WHISPER_RELEASES_API_URL: &str =
+    "https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=30";
+
+/// Finds the newest whisper.cpp release that actually ships the prebuilt Windows x64 archive.
+fn resolve_whisper_win_x64_zip_url() -> Result<String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(30)))
+        .build()
+        .into();
+    let mut response = agent
+        .get(WHISPER_RELEASES_API_URL)
+        .header("User-Agent", "ALVR-Overlay-STT")
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .context("failed to query whisper.cpp releases")?;
+    let releases: serde_json::Value = response
+        .body_mut()
+        .read_json()
+        .context("failed to parse whisper.cpp releases")?;
+
+    releases
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| !r["draft"].as_bool().unwrap_or(false))
+        .flat_map(|r| r["assets"].as_array().into_iter().flatten())
+        .find(|a| a["name"].as_str() == Some(WHISPER_WIN_X64_ZIP_NAME))
+        .and_then(|a| a["browser_download_url"].as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            alvr_common::anyhow::anyhow!("no release with {WHISPER_WIN_X64_ZIP_NAME} found")
+        })
+}
 
 pub fn models_root(config_dir: &Path) -> PathBuf {
     config_dir.join("overlay_models")
@@ -160,7 +197,11 @@ fn stream_download_file(
     }
     let tmp = dest.with_extension("part");
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(600)))
+        // Models can be >1 GB; do not cap total time, only stalls.
+        .timeout_global(None)
+        .timeout_connect(Some(std::time::Duration::from_secs(30)))
+        .timeout_recv_response(Some(std::time::Duration::from_secs(60)))
+        .timeout_recv_body(Some(std::time::Duration::from_secs(120)))
         .build()
         .into();
 
@@ -220,8 +261,12 @@ fn ensure_whisper_runtime(config_dir: &Path, on_progress: &dyn Fn(f32, &str)) ->
     let bin_dir = whisper_bin_dir(config_dir);
     fs::create_dir_all(&bin_dir)?;
     let zip_path = bin_dir.join("whisper-bin-x64.zip");
+    let zip_url = resolve_whisper_win_x64_zip_url().unwrap_or_else(|e| {
+        alvr_common::warn!("{e:#}; falling back to pinned whisper.cpp runtime");
+        WHISPER_WIN_X64_ZIP_FALLBACK_URL.to_owned()
+    });
     stream_download_file(
-        WHISPER_WIN_X64_ZIP_URL,
+        &zip_url,
         &zip_path,
         on_progress,
         "Downloading whisper.cpp runtime...",
