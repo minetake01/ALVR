@@ -12,6 +12,11 @@
     .\tools\build-release.ps1 -StreamerOnly      # Build PC streamer + dashboard only
     .\tools\build-release.ps1 -ClientOnly -Install  # Build APK and adb install to Quest
     .\tools\build-release.ps1 -Package           # Distribution profile + zip archive
+
+.NOTES
+    With -Install, the target device is chosen by -DeviceSerial, otherwise by the serial
+    written in `tools\device-serial` (git-ignored, optional).
+    If neither is given, `adb install` runs without `-s` as before.
 #>
 [CmdletBinding()]
 param(
@@ -118,6 +123,17 @@ try {
         $apk = Join-Path $RepoRoot "build\alvr_client_android\alvr_client_android.apk"
         if (-not (Test-Path $apk)) {
             throw "APK not found at '$apk'. Build the client first."
+        }
+        if (-not $DeviceSerial) {
+            # Default device serial from the git-ignored file `tools\device-serial`.
+            $serialFile = Join-Path $PSScriptRoot "device-serial"
+            if (Test-Path $serialFile) {
+                $line = (Get-Content -Path $serialFile -Raw -Encoding UTF8).Trim()
+                if ($line) {
+                    $DeviceSerial = $line
+                    Write-Host "Using device serial from tools\device-serial: $DeviceSerial" -ForegroundColor DarkGray
+                }
+            }
         }
         $adbArgs = @()
         if ($DeviceSerial) {
